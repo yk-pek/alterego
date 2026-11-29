@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="AlterEgo">
+  <circle cx="32" cy="32" r="30" fill="#14213d"/>
+  <circle cx="32" cy="32" r="26" fill="none" stroke="#c9a54a" stroke-width="1.5"/>
+  <circle cx="32" cy="32" r="22.5" fill="none" stroke="#c9a54a" stroke-width="0.6" stroke-dasharray="1.4 2.2"/>
+  <!-- two overlapping profiles: the self and its alter ego -->
+  <circle cx="26.5" cy="30" r="10" fill="none" stroke="#f4efe2" stroke-width="2.2"/>
+  <circle cx="37.5" cy="34" r="10" fill="none" stroke="#c9a54a" stroke-width="2.2"/>
+  <circle cx="32" cy="32" r="2.2" fill="#f4efe2"/>
+</svg>

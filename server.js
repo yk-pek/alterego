@@ -1,0 +1,735 @@
+// AlterEgo: the Alternet's official identity. Server-rendered Express app in
+// front of the on-chain registry, plus an OpenID Connect provider.
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { getAddress, isAddress, formatEther, verifyMessage } from 'viem';
+import nacl from 'tweetnacl';
+import bs58 from 'bs58';
+import { makeDb } from './lib/db.js';
+import { makeChain, registry, deployRegistry, ABI, bytes32ToSolana, solanaToBytes32 } from './lib/chain.js';
+import { makeRequests, solanaFields, RequestError, pad } from './lib/requests.js';
+import { makeProvider, registerClient } from './lib/oidc.js';
+import { STANDINGS, STATES, LEVELS } from './lib/typed.js';
+import * as pages from './lib/pages.js';
+
+// ---------- config ----------
+
+const env = process.env;
+if (env.HTTPS_PROXY || env.https_proxy) {
+  // SILOS apps reach the internet through a proxy; Node's fetch needs telling.
+  const { EnvHttpProxyAgent, setGlobalDispatcher } = await import('undici');
+  setGlobalDispatcher(new EnvHttpProxyAgent());
+}
+if (!env.DATABASE_URL) {
+  console.error('DATABASE_URL is not set');
+  process.exit(1);
+}
+const PORT = Number(env.PORT || 3000);
+const cfg = {
+  publicUrl: (env.PUBLIC_URL || `http://localhost:${PORT}`).replace(/\/+$/, ''),
+  chainId: Number(env.CHAIN_ID || 84532),
+  rpcUrl: env.RPC_URL || 'https://sepolia.base.org',
+  networkName: env.NETWORK_NAME || 'Base Sepolia',
+  explorerUrl: (env.EXPLORER_URL || 'https://sepolia.basescan.org').replace(/\/+$/, ''),
+  initialOwner: env.INITIAL_OWNER && isAddress(env.INITIAL_OWNER) ? getAddress(env.INITIAL_OWNER) : null,
+  registryAddress: null,
+  relayer: null,
+};
+const host = new URL(cfg.publicUrl).host;
+const COOKIE = cfg.publicUrl.startsWith('https://') ? '__Host-alterego' : 'alterego';
+const SESSION_DAYS = 14;
+
+const db = makeDb(env.DATABASE_URL);
+await db.init();
+
+const chainCtx = makeChain({ rpcUrl: cfg.rpcUrl, chainId: cfg.chainId, networkName: cfg.networkName, relayerKey: env.RELAYER_KEY || undefined });
+cfg.relayer = chainCtx.relayer;
+cfg.registryAddress = env.REGISTRY_ADDRESS && isAddress(env.REGISTRY_ADDRESS) ? getAddress(env.REGISTRY_ADDRESS) : await db.getMeta('registry_address');
+
+let reg = cfg.registryAddress ? registry(chainCtx, cfg.registryAddress) : null;
+async function getRegistry() {
+  if (!reg) throw new RequestError(503, 'The registry is not deployed yet.');
+  return reg;
+}
+
+// ---------- reading the register (with a short cache) ----------
+
+const cache = new Map();
+function cached(key, ms, fn) {
+  const hit = cache.get(key);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const value = fn().catch((err) => {
+    cache.delete(key);
+    throw err;
+  });
+  cache.set(key, { until: Date.now() + ms, value });
+  return value;
+}
+const clearCache = () => cache.clear();
+
+function withSolana(m) {
+  return m ? { ...m, solanaAddresses: m.solana.map((b) => bytes32ToSolana(bs58, b)) } : m;
+}
+const getMember = (id) => (reg && id ? cached(`m:${id}`, 15_000, async () => withSolana(await reg.member(id))) : Promise.resolve(null));
+
+async function resolveUser(session) {
+  if (!session) return null;
+  const user = { address: session.address, kind: session.kind, member: null, office: false, owner: false };
+  if (!reg) {
+    user.office = session.kind === 'evm' && session.address === cfg.initialOwner;
+    return user;
+  }
+  const id = await cached(`w:${session.kind}:${session.address}`, 15_000, () =>
+    session.kind === 'sol' ? reg.memberIdOfSolana(solanaToBytes32(bs58, session.address)) : reg.memberIdOf(session.address),
+  );
+  user.member = id ? await getMember(id) : null;
+  if (session.kind === 'evm') {
+    user.office = await cached(`o:${session.address}`, 15_000, () => reg.isOffice(session.address));
+    user.owner = (await cached('owner', 15_000, () => reg.owner())) === session.address;
+  }
+  return user;
+}
+
+const requests = makeRequests({ db, getRegistry, chainCtx, onChange: clearCache });
+
+// ---------- app ----------
+
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', true);
+
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+app.use((req, res, next) => {
+  // Log-in pages end in a redirect to the app, so they can't restrict form-action.
+  res.setHeader('Content-Security-Policy', req.path.startsWith('/interaction/') || req.path.startsWith('/oidc/') ? CSP : CSP + "; form-action 'self'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  if (cfg.publicUrl.startsWith('https://')) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  next();
+});
+
+const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+function readCookie(req, name) {
+  for (const part of (req.get('cookie') || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > -1 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return null;
+}
+function setSessionCookie(res, token, maxAge) {
+  const secure = COOKIE.startsWith('__Host-') ? '; Secure' : '';
+  res.append('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure}`);
+}
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+    this.expose = true;
+  }
+}
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+const buckets = new Map();
+function rateLimit(key, max, windowMs) {
+  const now = Date.now();
+  const hits = (buckets.get(key) || []).filter((t) => now - t < windowMs);
+  if (hits.length >= max) throw new HttpError(429, 'Slow down a little and try again shortly.');
+  hits.push(now);
+  buckets.set(key, hits);
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, hits] of buckets) if (hits.every((t) => now - t > 3600_000)) buckets.delete(k);
+}, 600_000).unref();
+
+// Static files (fonts, styles, the wallet script).
+app.use('/static', express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), 'public'), { maxAge: '1d', index: false }));
+app.get('/registry.abi.json', (req, res) => res.json(ABI));
+
+// The OpenID provider handles its own routes; mounted before body parsers.
+const provider = await makeProvider({ db, issuer: cfg.publicUrl, getMember });
+const oidcCallback = provider.callback();
+app.use((req, res, next) => {
+  if (req.path.startsWith('/oidc/') || req.path === '/.well-known/openid-configuration') return oidcCallback(req, res);
+  next();
+});
+
+app.use(express.json({ limit: '64kb' }));
+app.use(express.urlencoded({ extended: false, limit: '16kb' }));
+
+// Session.
+app.use(
+  wrap(async (req, res, next) => {
+    const token = readCookie(req, COOKIE);
+    req.session = null;
+    if (token && /^[A-Za-z0-9_-]{20,64}$/.test(token)) {
+      const { rows } = await db.query('SELECT kind, address FROM sessions WHERE token_hash = $1 AND expires_at > now()', [sha256(token)]);
+      req.session = rows[0] || null;
+    }
+    try {
+      req.user = await resolveUser(req.session);
+    } catch (err) {
+      console.error('could not read the register', err.shortMessage || err.message);
+      req.user = req.session ? { address: req.session.address, kind: req.session.kind, member: null, office: false, owner: false, chainDown: true } : null;
+    }
+    next();
+  }),
+);
+
+// JSON calls that change things must come from our own pages.
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET') return next();
+  const origin = req.get('origin');
+  if (origin && origin !== cfg.publicUrl) return next(new HttpError(403, 'Requests must come from AlterEgo itself.'));
+  if (!req.is('application/json')) return next(new HttpError(415, 'Send JSON.'));
+  next();
+});
+
+function requireMember(req) {
+  if (!req.user) throw new HttpError(401, 'Sign in first.');
+  if (!req.user.member) throw new HttpError(403, 'This wallet is not in the register.');
+  if (req.user.member.state !== 1) throw new HttpError(403, 'Your entry is not active.');
+  return req.user.member;
+}
+function requireOffice(req) {
+  if (!req.user?.office) throw new HttpError(404, 'Not found');
+}
+function requireOwner(req) {
+  if (!req.user?.owner) throw new HttpError(403, 'Only the registry owner can do that.');
+}
+function evmAddress(v, field = 'wallet') {
+  if (typeof v !== 'string' || !isAddress(v.trim())) throw new HttpError(400, `That ${field} address is not valid.`);
+  return getAddress(v.trim());
+}
+function solAddress(v) {
+  let bytes;
+  try {
+    bytes = bs58.decode(String(v).trim());
+  } catch {
+    bytes = null;
+  }
+  if (!bytes || bytes.length !== 32) throw new HttpError(400, 'That Solana address is not valid.');
+  return bs58.encode(bytes);
+}
+const intIn = (v, allowed, word) => {
+  const n = Number(v);
+  if (!Number.isInteger(n) || !allowed[n]) throw new HttpError(400, `Choose a ${word}.`);
+  return n;
+};
+const memberIdParam = (v) => {
+  if (!/^[0-9]{1,6}$/.test(String(v))) throw new HttpError(404, 'Not found');
+  return Number(v);
+};
+const reqUrl = (id) => `/r/${id}`;
+const send = (res, page) => res.type('html').send(String(page));
+
+// ---------- sign-in ----------
+
+app.post(
+  '/api/auth/nonce',
+  wrap(async (req, res) => {
+    rateLimit(`nonce:${req.ip}`, 30, 600_000);
+    const kind = req.body?.kind === 'sol' ? 'sol' : 'evm';
+    const address = kind === 'sol' ? solAddress(req.body?.address) : evmAddress(req.body?.address);
+    const nonce = randomBytes(16).toString('hex');
+    const issued = new Date().toISOString();
+    const message =
+      kind === 'evm'
+        ? `${host} wants you to sign in with your Ethereum account:\n${address}\n\nSign in to AlterEgo. This proves you hold this wallet; it costs nothing and sends no transaction.\n\nURI: ${cfg.publicUrl}\nVersion: 1\nChain ID: ${cfg.chainId}\nNonce: ${nonce}\nIssued At: ${issued}`
+        : `${host} wants you to sign in with your Solana account:\n${address}\n\nSign in to AlterEgo. This proves you hold this wallet; it costs nothing and sends no transaction.\n\nURI: ${cfg.publicUrl}\nNonce: ${nonce}\nIssued At: ${issued}`;
+    await db.query('INSERT INTO nonces (nonce, kind, address, message) VALUES ($1, $2, $3, $4)', [nonce, kind, address, message]);
+    res.json({ nonce, message });
+  }),
+);
+
+app.post(
+  '/api/auth/verify',
+  wrap(async (req, res) => {
+    rateLimit(`verify:${req.ip}`, 30, 600_000);
+    const { nonce, signature } = req.body || {};
+    if (typeof nonce !== 'string' || typeof signature !== 'string') throw new HttpError(400, 'Missing nonce or signature.');
+    const { rows } = await db.query(
+      `UPDATE nonces SET used = true WHERE nonce = $1 AND used = false AND created_at > now() - interval '10 minutes' RETURNING kind, address, message`,
+      [nonce],
+    );
+    const ch = rows[0];
+    if (!ch) throw new HttpError(400, 'That sign-in request expired. Try again.');
+    let ok = false;
+    try {
+      if (ch.kind === 'evm') {
+        // Plain wallets locally; smart-contract wallets through the chain.
+        ok = await verifyMessage({ address: ch.address, message: ch.message, signature });
+        if (!ok && reg) ok = await chainCtx.publicClient.verifyMessage({ address: ch.address, message: ch.message, signature });
+      } else {
+        const sig = signature.startsWith('0x') ? Buffer.from(signature.slice(2), 'hex') : bs58.decode(signature);
+        ok = sig.length === 64 && nacl.sign.detached.verify(new TextEncoder().encode(ch.message), sig, bs58.decode(ch.address));
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) throw new HttpError(401, 'That signature does not match the wallet.');
+    const token = randomBytes(32).toString('base64url');
+    await db.query(`INSERT INTO sessions (token_hash, kind, address, expires_at) VALUES ($1, $2, $3, now() + make_interval(days => $4))`, [sha256(token), ch.kind, ch.address, SESSION_DAYS]);
+    setSessionCookie(res, token, SESSION_DAYS * 86400);
+    res.json({ ok: true });
+  }),
+);
+
+app.post(
+  '/api/auth/logout',
+  wrap(async (req, res) => {
+    const token = readCookie(req, COOKIE);
+    if (token) await db.query('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
+    setSessionCookie(res, '', 0);
+    res.json({ ok: true });
+  }),
+);
+
+// ---------- pages ----------
+
+app.get(
+  '/',
+  wrap(async (req, res) => {
+    let stats = null;
+    if (reg) stats = { members: await cached('count', 30_000, () => reg.memberCount()).catch(() => null) };
+    if (stats && stats.members === null) stats = null;
+    send(res, pages.home({ user: req.user, cfg, stats }));
+  }),
+);
+
+app.get(
+  '/me',
+  wrap(async (req, res) => {
+    if (!req.user?.member) return res.redirect('/');
+    const m = req.user.member;
+    const open = await requests.list({ statuses: ['open'], limit: 100 });
+    const mine = open.filter((r) => r.createdBy === req.user.address || r.data.member === m.id || r.data.inviter === m.id);
+    send(res, pages.me({ user: req.user, cfg, requests: mine, inviter: m.invitedBy }));
+  }),
+);
+
+app.get(
+  '/r/:id',
+  wrap(async (req, res) => {
+    const row = await requests.load(req.params.id);
+    if (!row) throw new HttpError(404, 'There is no such request. It may have been mistyped.');
+    send(res, pages.requestPage({ user: req.user, cfg, r: requests.describe(row) }));
+  }),
+);
+
+async function registryInfo() {
+  if (!reg) return { address: null };
+  return cached('info', 30_000, async () => {
+    const all = await reg.allMembers();
+    const byStanding = {};
+    const byState = {};
+    for (const m of all) {
+      if (m.state === 1) byStanding[m.standing] = (byStanding[m.standing] || 0) + 1;
+      byState[m.state] = (byState[m.state] || 0) + 1;
+    }
+    return { address: reg.address, owner: await reg.owner(), total: all.length, byStanding, byState, members: all.map(withSolana) };
+  });
+}
+
+app.get(
+  '/registry',
+  wrap(async (req, res) => {
+    send(res, pages.registryPage({ user: req.user, cfg, info: await registryInfo() }));
+  }),
+);
+
+app.get('/developers', (req, res) => send(res, pages.developersPage({ user: req.user, cfg })));
+
+app.get(
+  '/office',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    const info = { ...(await registryInfo()) };
+    if (cfg.relayer) {
+      info.relayerBalance = await chainCtx.publicClient
+        .getBalance({ address: cfg.relayer })
+        .then((b) => Number(formatEther(b)).toFixed(5))
+        .catch(() => null);
+    }
+    const waiting = reg ? await requests.list({ statuses: ['open'], limit: 100 }) : [];
+    const { rows: clients } = await db.query('SELECT * FROM oidc_clients ORDER BY created_at DESC');
+    const { rows: log } = await db.query('SELECT * FROM txlog ORDER BY id DESC LIMIT 30');
+    const offices = reg ? await officeList() : [];
+    let newClient = null;
+    if (typeof req.query.client === 'string') {
+      const { rows } = await db.query(`SELECT value FROM meta WHERE key = $1`, ['newclient:' + req.query.client]);
+      if (rows[0]) {
+        newClient = JSON.parse(rows[0].value);
+        await db.query('DELETE FROM meta WHERE key = $1', ['newclient:' + req.query.client]);
+      }
+    }
+    send(res, pages.officePage({ user: req.user, cfg, info, waiting, members: info.members || [], clients, log, offices, newClient }));
+  }),
+);
+
+/** Office members: those we have seen added (plus the owner), checked live. */
+async function officeList() {
+  const seen = JSON.parse((await db.getMeta('office_seen')) || '[]');
+  const owner = await reg.owner();
+  const all = [...new Set([owner, ...seen])];
+  const live = [];
+  for (const a of all) if (await reg.isOffice(a)) live.push(a);
+  return live;
+}
+
+// ---------- changes to the register ----------
+
+/** Create a request; the browser then signs `sign` (if any) straight away. */
+async function start(res, kind, fields, by, signNow) {
+  const r = await requests.create(kind, fields, by);
+  res.json({ id: r.id, url: reqUrl(r.id), sign: signNow });
+}
+
+app.post(
+  '/api/invite',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    rateLimit(`invite:${m.id}`, 20, 3600_000);
+    const invitee = evmAddress(req.body?.invitee);
+    if (await (await getRegistry()).memberIdOf(invitee)) throw new HttpError(409, 'That wallet already belongs to a member.');
+    await start(res, 'admit', { inviter: m.id, invitee, standing: null }, req.user.address, 'invite');
+  }),
+);
+
+app.post(
+  '/api/wallets/add',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    const wallet = evmAddress(req.body?.wallet);
+    if (await (await getRegistry()).memberIdOf(wallet)) throw new HttpError(409, 'That wallet already belongs to a member.');
+    await start(res, 'add_wallet', { member: m.id, wallet }, req.user.address, 'existing');
+  }),
+);
+
+app.post(
+  '/api/wallets/remove',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    const wallet = evmAddress(req.body?.wallet);
+    if (!m.wallets.includes(wallet)) throw new HttpError(400, 'That wallet is not on your entry.');
+    if (m.wallets.length < 2) throw new HttpError(400, "Your last wallet can't be removed.");
+    await start(res, 'remove_wallet', { member: m.id, wallet }, req.user.address, 'member');
+  }),
+);
+
+app.post(
+  '/api/solana/link',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    const solana = solAddress(req.body?.solana);
+    const r = await getRegistry();
+    if (await r.memberIdOfSolana(solanaToBytes32(bs58, solana))) throw new HttpError(409, 'That Solana wallet is already linked to a member.');
+    const created = await requests.create('link_solana', solanaFields({ chainId: cfg.chainId, contract: r.address, member: m.id, solana }), req.user.address);
+    res.json({ id: created.id, url: reqUrl(created.id), sign: 'member', solanaText: created.data.solanaText });
+  }),
+);
+
+app.post(
+  '/api/solana/unlink',
+  wrap(async (req, res) => {
+    const solana = solAddress(req.body?.solana);
+    const r = await getRegistry();
+    const owner = await r.memberIdOfSolana(solanaToBytes32(bs58, solana));
+    if (!owner) throw new HttpError(404, 'That Solana wallet is not linked.');
+    if (!req.user?.office) {
+      const m = requireMember(req);
+      if (m.id !== owner) throw new HttpError(403, 'That Solana wallet is not on your entry.');
+    }
+    await start(res, 'unlink_solana', { member: owner, solana, solana32: solanaToBytes32(bs58, solana) }, req.user.address, 'member');
+  }),
+);
+
+app.get(
+  '/api/requests/:id/parts/:key',
+  wrap(async (req, res) => {
+    res.json(await requests.partToSign(req.params.id, req.params.key));
+  }),
+);
+
+app.post(
+  '/api/requests/:id/parts/:key',
+  wrap(async (req, res) => {
+    rateLimit(`sign:${req.ip}`, 60, 600_000);
+    const out = await requests.submitSignature(req.params.id, req.params.key, { signer: req.body?.signer, signature: req.body?.signature });
+    res.json({ status: out.status, url: reqUrl(out.id), result: out.data.result || null });
+  }),
+);
+
+app.post(
+  '/api/requests/:id/cancel',
+  wrap(async (req, res) => {
+    const row = await requests.load(req.params.id);
+    if (!row) throw new HttpError(404, 'No such request.');
+    if (!req.user || !(req.user.office || req.user.address === row.created_by)) throw new HttpError(403, 'Only the person who started it, or the Office, can cancel this.');
+    await requests.cancel(row.id);
+    res.json({ ok: true, url: reqUrl(row.id) });
+  }),
+);
+
+// ---------- the Identity Office ----------
+
+app.post(
+  '/api/office/deploy',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    if (reg) throw new HttpError(409, 'The registry is already deployed.');
+    if (!cfg.initialOwner || req.user.address !== cfg.initialOwner) throw new HttpError(403, 'Only the initial owner can deploy.');
+    rateLimit('deploy', 3, 3600_000);
+    const { address, hash } = await deployRegistry(chainCtx, cfg.initialOwner).catch((err) => {
+      console.error('deploy failed', err);
+      throw new HttpError(502, /insufficient funds/i.test(String(err?.message)) ? 'The relayer has no test ETH for gas yet. Send some to it first.' : 'Deployment failed. See the logs.');
+    });
+    await db.setMeta('registry_address', address);
+    await db.query('INSERT INTO txlog (kind, tx_hash) VALUES ($1, $2)', ['deploy', hash]);
+    cfg.registryAddress = address;
+    reg = registry(chainCtx, address);
+    clearCache();
+    res.json({ ok: true, address, reload: true });
+  }),
+);
+
+app.post(
+  '/api/office/admit',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    const invitee = evmAddress(req.body?.invitee);
+    const standing = intIn(req.body?.standing ?? 1, STANDINGS, 'standing');
+    if (await (await getRegistry()).memberIdOf(invitee)) throw new HttpError(409, 'That wallet already belongs to a member.');
+    await start(res, 'admit', { inviter: 0, invitee, standing }, req.user.address, 'admit');
+  }),
+);
+
+app.post(
+  '/api/office/requests/:id/standing',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await requests.setStanding(req.params.id, intIn(req.body?.standing, STANDINGS, 'standing'));
+    res.json({ ok: true });
+  }),
+);
+
+for (const [field, kind, names, word] of [
+  ['standing', 'set_standing', STANDINGS, 'standing'],
+  ['state', 'set_state', STATES, 'state'],
+  ['level', 'set_level', LEVELS, 'assurance level'],
+]) {
+  app.post(
+    `/api/office/member/:id/${field}`,
+    wrap(async (req, res) => {
+      requireOffice(req);
+      const member = memberIdParam(req.params.id);
+      if (!(await getMember(member))) throw new HttpError(404, 'No such member.');
+      await start(res, kind, { member, [field]: intIn(req.body?.[field], names, word) }, req.user.address, 'office');
+    }),
+  );
+}
+
+app.post(
+  '/api/office/member/:id/recover',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    const member = memberIdParam(req.params.id);
+    if (!(await getMember(member))) throw new HttpError(404, 'No such member.');
+    const wallet = evmAddress(req.body?.wallet);
+    const other = await (await getRegistry()).memberIdOf(wallet);
+    if (other && other !== member) throw new HttpError(409, 'That wallet belongs to another member.');
+    await start(res, 'recover', { member, wallet }, req.user.address, 'office');
+  }),
+);
+
+app.post(
+  '/api/office/office',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    requireOwner(req);
+    const account = evmAddress(req.body?.account);
+    const enabled = req.body?.enabled === true || req.body?.enabled === 'true';
+    if (enabled) {
+      const seen = JSON.parse((await db.getMeta('office_seen')) || '[]');
+      if (!seen.includes(account)) await db.setMeta('office_seen', JSON.stringify([...seen, account]));
+    }
+    await start(res, 'set_office', { account, enabled }, req.user.address, 'owner');
+  }),
+);
+
+app.post(
+  '/api/office/transfer',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    requireOwner(req);
+    const newOwner = evmAddress(req.body?.newOwner, 'owner');
+    await start(res, 'transfer_owner', { newOwner }, req.user.address, 'owner');
+  }),
+);
+
+function cleanUris(value, { required }) {
+  const list = String(value || '')
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (required && !list.length) throw new HttpError(400, 'Give at least one redirect URI.');
+  if (list.length > 5) throw new HttpError(400, 'Up to five URIs.');
+  for (const u of list) {
+    let url;
+    try {
+      url = new URL(u);
+    } catch {
+      throw new HttpError(400, `Not a URL: ${u}`);
+    }
+    const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+    if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) throw new HttpError(400, 'Redirect URIs must use https.');
+    if (url.hash) throw new HttpError(400, 'Redirect URIs cannot contain #.');
+  }
+  return list;
+}
+
+app.post(
+  '/api/office/clients',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    const name = String(req.body?.name || '').trim().slice(0, 60);
+    if (!name) throw new HttpError(400, 'Give the app a name.');
+    const redirectUris = cleanUris(req.body?.redirect_uris, { required: true });
+    // Pairwise subjects are worked out per host, so one app = one host.
+    if (new Set(redirectUris.map((u) => new URL(u).host)).size > 1) throw new HttpError(400, 'All redirect URIs must be on the same host. Register one app per site.');
+    const postLogout = cleanUris(req.body?.post_logout_redirect_uris, { required: false });
+    const meta = await registerClient(db, { name, redirectUris, postLogoutRedirectUris: postLogout, createdBy: req.user.address });
+    const ticket = randomBytes(9).toString('base64url');
+    await db.setMeta('newclient:' + ticket, JSON.stringify({ client_id: meta.client_id, client_secret: meta.client_secret }));
+    res.json({ ok: true, url: `/office?client=${ticket}` });
+  }),
+);
+
+app.post(
+  '/api/office/clients/:id/disable',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await db.query('UPDATE oidc_clients SET disabled = true WHERE client_id = $1', [req.params.id]);
+    await db.query(`DELETE FROM oidc_payloads WHERE payload->>'clientId' = $1`, [req.params.id]);
+    res.json({ ok: true, reload: true });
+  }),
+);
+
+// ---------- public lookups ----------
+
+app.get(
+  '/api/lookup',
+  wrap(async (req, res) => {
+    rateLimit(`lookup:${req.ip}`, 120, 60_000);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const r = await getRegistry();
+    let id = 0;
+    if (typeof req.query.wallet === 'string') id = await cached(`w:evm:${evmAddress(req.query.wallet)}`, 15_000, () => r.memberIdOf(evmAddress(req.query.wallet)));
+    else if (typeof req.query.solana === 'string') {
+      const s = solAddress(req.query.solana);
+      id = await cached(`w:sol:${s}`, 15_000, () => r.memberIdOfSolana(solanaToBytes32(bs58, s)));
+    } else throw new HttpError(400, 'Give ?wallet= or ?solana=');
+    const m = id ? await getMember(id) : null;
+    if (!m) return res.json({ member: false });
+    res.json({ member: true, active: m.state === 1, standing: (STANDINGS[m.standing] || '').toLowerCase(), level: (LEVELS[m.level] || '').toLowerCase(), state: (STATES[m.state] || '').toLowerCase() });
+  }),
+);
+
+app.get('/.well-known/alterego.json', (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.json({ issuer: cfg.publicUrl, chainId: cfg.chainId, network: cfg.networkName, registry: cfg.registryAddress, abi: `${cfg.publicUrl}/registry.abi.json` });
+});
+
+// Settings the wallet script needs (switching to the right network).
+app.get('/api/config', (req, res) => {
+  res.json({ chainId: cfg.chainId, chainName: cfg.networkName, rpcUrl: cfg.rpcUrl, explorerUrl: cfg.explorerUrl });
+});
+
+app.get('/health', (req, res) => res.json({ ok: true }));
+
+// ---------- Log in with AlterEgo: the interaction pages ----------
+
+app.get(
+  '/interaction/:uid',
+  wrap(async (req, res) => {
+    const details = await provider.interactionDetails(req, res);
+    const client = await provider.Client.find(details.params.client_id);
+    if (!client) throw new HttpError(400, 'Unknown app.');
+    const needsLogin = details.prompt.name === 'login';
+    const scopes = String(details.params.scope || 'openid').split(' ').filter((s) => ['openid', 'alterego', 'alterego.number'].includes(s));
+    res.setHeader('Cache-Control', 'no-store');
+    send(res, pages.interactionPage({ user: req.user, client, details, scopes, needsLogin }));
+  }),
+);
+
+app.post(
+  '/interaction/:uid/login',
+  wrap(async (req, res) => {
+    const details = await provider.interactionDetails(req, res);
+    if (details.prompt.name !== 'login') throw new HttpError(400, 'Unexpected step.');
+    const m = req.user?.member;
+    if (!m || m.state !== 1) return res.redirect(303, `/interaction/${details.uid}`);
+    await provider.interactionFinished(req, res, { login: { accountId: String(m.id) } }, { mergeWithLastSubmission: false });
+  }),
+);
+
+app.post(
+  '/interaction/:uid/consent',
+  wrap(async (req, res) => {
+    const details = await provider.interactionDetails(req, res);
+    if (details.prompt.name !== 'consent') throw new HttpError(400, 'Unexpected step.');
+    const { prompt, params, session } = details;
+    let grant = details.grantId ? await provider.Grant.find(details.grantId) : null;
+    if (!grant) grant = new provider.Grant({ accountId: session.accountId, clientId: params.client_id });
+    if (prompt.details.missingOIDCScope) grant.addOIDCScope(prompt.details.missingOIDCScope.join(' '));
+    if (prompt.details.missingOIDCClaims) grant.addOIDCClaims(prompt.details.missingOIDCClaims);
+    if (prompt.details.missingResourceScopes) {
+      for (const [indicator, scope] of Object.entries(prompt.details.missingResourceScopes)) grant.addResourceScope(indicator, scope.join(' '));
+    }
+    const grantId = await grant.save();
+    await provider.interactionFinished(req, res, { consent: { grantId } }, { mergeWithLastSubmission: true });
+  }),
+);
+
+app.post(
+  '/interaction/:uid/abort',
+  wrap(async (req, res) => {
+    await provider.interactionFinished(req, res, { error: 'access_denied', error_description: 'The member cancelled.' }, { mergeWithLastSubmission: false });
+  }),
+);
+
+// ---------- errors ----------
+
+app.use((req, res) => {
+  res.status(404);
+  send(res, pages.errorPage({ user: req.user, status: 404, message: 'There is nothing at this address.' }));
+});
+
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode || 500;
+  const expose = err.expose || err instanceof HttpError || err instanceof RequestError;
+  const message = expose && status < 500 ? err.message : status === 502 || status === 503 ? err.message : 'Something went wrong on our side.';
+  if (!expose || status >= 500) console.error(req.method, req.path, err);
+  if (res.headersSent) return next(err);
+  res.status(status);
+  if (req.path.startsWith('/api/')) return res.json({ error: message });
+  // oidc-provider's own errors (e.g. an interaction that expired).
+  const msg = err.name === 'SessionNotFound' || err.name === 'InvalidRequest' ? 'This log-in has expired. Go back to the app and start again.' : message;
+  send(res, pages.errorPage({ user: req.user, status, message: msg }));
+});
+
+// Tidy up every hour.
+setInterval(() => {
+  db.query(`DELETE FROM nonces WHERE created_at < now() - interval '1 day'`).catch(() => {});
+  db.query(`DELETE FROM sessions WHERE expires_at < now()`).catch(() => {});
+  db.query(`DELETE FROM oidc_payloads WHERE expires_at < now() - interval '1 day'`).catch(() => {});
+  db.query(`DELETE FROM meta WHERE key LIKE 'newclient:%'`).catch(() => {});
+}, 3600_000).unref();
+
+app.listen(PORT, () => console.log(`AlterEgo on ${cfg.publicUrl} (port ${PORT}); registry ${cfg.registryAddress || 'not deployed'}; relayer ${cfg.relayer || 'not set'}`));
+
+export { app };
