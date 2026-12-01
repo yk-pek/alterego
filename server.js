@@ -180,6 +180,33 @@ const oidcCallback = provider.callback();
 const apps = makeApps(db);
 await apps.seedDemo();
 
+// First-party apps set up by whoever runs AlterEgo (e.g. the Library), so no
+// one has to copy a secret by hand. SEED_CLIENTS is a JSON list of
+// { id, name, redirects: [...], logout: [...], secretEnv }, and the secret
+// itself sits in the named (secret) environment variable.
+try {
+  for (const c of JSON.parse(env.SEED_CLIENTS || '[]')) {
+    const secret = env[c.secretEnv];
+    if (!c.id || !secret || !Array.isArray(c.redirects)) {
+      console.error(`SEED_CLIENTS: skipping ${c.id || '(no id)'}: missing id, redirects or secret`);
+      continue;
+    }
+    const metadata = {
+      client_id: c.id, client_secret: secret, client_name: c.name || c.id,
+      redirect_uris: c.redirects, post_logout_redirect_uris: c.logout || [],
+      grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'client_secret_basic', subject_type: 'pairwise',
+    };
+    await db.query(
+      `INSERT INTO oidc_clients (client_id, name, metadata, created_by, status, description)
+       VALUES ($1, $2, $3, 'system', 'approved', 'Set up with AlterEgo (SEED_CLIENTS).')
+       ON CONFLICT (client_id) DO UPDATE SET name = EXCLUDED.name, metadata = EXCLUDED.metadata, status = 'approved', disabled = false`,
+      [c.id, metadata.client_name, metadata],
+    );
+  }
+} catch (err) {
+  console.error('SEED_CLIENTS is not valid JSON:', err.message);
+}
+
 // "Try it" on the Developers page: AlterEgo logs in to itself with the same
 // package other apps use, as a built-in app.
 const TRY_ID = 'alterego-try';
