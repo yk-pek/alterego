@@ -4,6 +4,8 @@
 
 AlterEgo is the Alternet's official identity. Members log in to your app with AlterEgo, and you learn that they are an active member and their standing (builder, citizen or founder), under an ID made for your app only. You never see their wallets.
 
+Coding with an AI agent? Point it at [`AGENTS.md`](AGENTS.md): it has the whole integration, step by step.
+
 ## Install
 
 ```sh
