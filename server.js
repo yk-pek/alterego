@@ -732,4 +732,15 @@ setInterval(() => {
 
 app.listen(PORT, () => console.log(`AlterEgo on ${cfg.publicUrl} (port ${PORT}); registry ${cfg.registryAddress || 'not deployed'}; relayer ${cfg.relayer || 'not set'}`));
 
+// Say in the log whether the chain can be reached, and what the relayer holds.
+(async () => {
+  try {
+    const id = await chainCtx.publicClient.getChainId();
+    const bal = cfg.relayer ? formatEther(await chainCtx.publicClient.getBalance({ address: cfg.relayer })) : null;
+    console.log(`chain reachable: id ${id}${id !== cfg.chainId ? ` (EXPECTED ${cfg.chainId})` : ''}${bal !== null ? `; relayer balance ${bal} ETH` : ''}`);
+  } catch (err) {
+    console.error('chain NOT reachable:', err.shortMessage || err.message);
+  }
+})();
+
 export { app };
