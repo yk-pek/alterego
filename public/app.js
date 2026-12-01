@@ -90,7 +90,7 @@
       var ch = await api('POST', '/api/auth/nonce', { kind: 'evm', address: address });
       var signature = await evm().request({ method: 'personal_sign', params: [textHex(ch.message), address] });
       await api('POST', '/api/auth/verify', { nonce: ch.nonce, signature: signature });
-      location.reload();
+      afterLogin(el);
     } catch (err) {
       say(el, friendly(err), 'bad');
     }
@@ -121,9 +121,50 @@
       var ch = await api('POST', '/api/auth/nonce', { kind: 'sol', address: address });
       var signature = await solSign(ch.message);
       await api('POST', '/api/auth/verify', { nonce: ch.nonce, signature: signature });
-      location.reload();
+      afterLogin(el);
     } catch (err) {
       say(el, friendly(err), 'bad');
+    }
+  }
+
+
+  // ---------- passkeys and passwords ----------
+
+  function afterLogin(el) {
+    var box = el.closest('[data-next]');
+    var next = box ? box.getAttribute('data-next') : null;
+    if (next) location.href = next;
+    else location.reload();
+  }
+
+  function webauthn() {
+    if (!window.SimpleWebAuthnBrowser || !window.PublicKeyCredential) throw new Error('This browser does not support passkeys. Use a password or your wallet instead.');
+    return window.SimpleWebAuthnBrowser;
+  }
+
+  async function passkeyLogin(el) {
+    try {
+      var wa = webauthn();
+      say(el, 'Waiting for your passkey…');
+      var o = await api('POST', '/api/auth/passkey/options', {});
+      var response = await wa.startAuthentication({ optionsJSON: o.options });
+      await api('POST', '/api/auth/passkey/verify', { challengeId: o.challengeId, response: response });
+      afterLogin(el);
+    } catch (err) {
+      say(el, err && err.name === 'NotAllowedError' ? 'Cancelled, or no passkey for AlterEgo on this device.' : friendly(err), 'bad');
+    }
+  }
+
+  async function addPasskey(form) {
+    try {
+      var wa = webauthn();
+      say(form, 'Follow your device\'s prompt…');
+      var o = await api('POST', '/api/passkeys/options', {});
+      var response = await wa.startRegistration({ optionsJSON: o.options });
+      await api('POST', '/api/passkeys/register', { challengeId: o.challengeId, response: response, name: new FormData(form).get('name') || '' });
+      location.reload();
+    } catch (err) {
+      say(form, err && err.name === 'InvalidStateError' ? 'This device already has a passkey for your entry.' : err && err.name === 'NotAllowedError' ? 'Cancelled.' : friendly(err), 'bad');
     }
   }
 
@@ -219,6 +260,7 @@
       return api('POST', '/api/auth/logout', {}).finally(function () { location.reload(); });
     }
     if (action === 'link-solana') return linkSolana(el);
+    if (action === 'passkey-login') return passkeyLogin(el);
     if (action === 'start') return startAndSign(el, el.getAttribute('data-endpoint'), fieldsFromData(el));
     if (action === 'post') {
       var c = el.getAttribute('data-confirm');
@@ -252,6 +294,33 @@
     if (!action) return;
     event.preventDefault();
     if (action === 'start-form') return startAndSign(form, form.getAttribute('data-endpoint'), fieldsFromForm(form));
+    if (action === 'add-passkey') return addPasskey(form);
+    if (action === 'password-login') {
+      say(form, 'Checking…');
+      return api('POST', '/api/auth/password', fieldsFromForm(form))
+        .then(function () { afterLogin(form); })
+        .catch(function (err) { say(form, friendly(err), 'bad'); });
+    }
+    if (action === 'password-start') {
+      say(form, 'Saving…');
+      return api('POST', '/api/password/start', fieldsFromForm(form))
+        .then(function (out) {
+          var box = document.querySelector('[data-totp]');
+          box.querySelector('[data-qr]').innerHTML = out.qr;
+          box.querySelector('[data-secret]').textContent = out.secret;
+          box.hidden = false;
+          form.hidden = true;
+          say(form, '');
+          box.querySelector('input').focus();
+        })
+        .catch(function (err) { say(form, friendly(err), 'bad'); });
+    }
+    if (action === 'password-confirm') {
+      say(form, 'Checking the code…');
+      return api('POST', '/api/password/confirm', fieldsFromForm(form))
+        .then(function () { location.reload(); })
+        .catch(function (err) { say(form, friendly(err), 'bad'); });
+    }
     if (action === 'post-form') {
       say(form, 'Working…');
       return api('POST', form.getAttribute('data-endpoint'), fieldsFromForm(form))

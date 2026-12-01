@@ -270,3 +270,66 @@ test('JSON calls from another origin are refused', async () => {
   const res = await ab.req('POST', '/api/invite', { json: { invitee: stranger.address }, headers: { origin: 'https://evil.example' } });
   assert.equal(res.status, 403);
 });
+
+// ---------- passwords with an authenticator code ----------
+import pg from 'pg';
+import { totpAt, currentStep } from '../lib/credentials.js';
+
+let pwSecret;
+let lastStep = 0;
+test('alice sets a username and password, confirmed with an authenticator code', async () => {
+  await assert.rejects(ab.api('POST', '/api/password/start', { username: 'alice', password: 'short' }), /at least 12/);
+  const out = await ab.api('POST', '/api/password/start', { username: 'Alice', password: 'violet harbour lantern 42' });
+  assert.equal(out.username, 'alice');
+  assert.match(out.qr, /<svg/);
+  pwSecret = out.secret.replace(/\s+/g, '');
+  await assert.rejects(ab.api('POST', '/api/password/confirm', { code: '000000' }), /doesn't match/);
+  await ab.api('POST', '/api/password/confirm', { code: totpAt(pwSecret, currentStep()) });
+  const me = await ab.page('/me');
+  assert.match(me.text, /Username <code>alice<\/code>/);
+});
+
+test('signing in with username, password and code; codes cannot be replayed; wrong tries fail the same way', async () => {
+  const b = new Browser();
+  const used = totpAt(pwSecret, currentStep());
+  await assert.rejects(b.api('POST', '/api/auth/password', { username: 'alice', password: 'violet harbour lantern 42', code: used }), /username, password or code is wrong/);
+  await assert.rejects(b.api('POST', '/api/auth/password', { username: 'alice', password: 'wrong password here', code: totpAt(pwSecret, currentStep() + 1) }), /username, password or code is wrong/);
+  await assert.rejects(b.api('POST', '/api/auth/password', { username: 'nobody', password: 'violet harbour lantern 42', code: '123456' }), /username, password or code is wrong/);
+  lastStep = currentStep() + 1;
+  await b.api('POST', '/api/auth/password', { username: 'ALICE', password: 'violet harbour lantern 42', code: totpAt(pwSecret, lastStep) });
+  const me = await b.page('/me');
+  assert.match(me.text, /0002/);
+  // A password session can still start changes; the wallet signs them.
+  const r = await b.api('POST', '/api/invite', { invitee: stranger.address });
+  assert.equal(r.sign, 'invite');
+  await b.api('POST', `/api/requests/${r.id}/cancel`, {});
+});
+
+test('changing sign-in methods needs a recent sign-in', async () => {
+  const db = new pg.Client({ connectionString: process.env.DATABASE_URL });
+  await db.connect();
+  const b = new Browser();
+  await b.signIn(alice);
+  await db.query(`UPDATE sessions SET created_at = now() - interval '1 hour' WHERE address = $1`, [alice.address]);
+  await assert.rejects(b.api('POST', '/api/passkeys/options', {}), /sign in again/);
+  await assert.rejects(b.api('POST', '/api/password/remove', {}), /sign in again/);
+  assert.doesNotMatch((await b.page('/me')).text, /Add a passkey/);
+  await db.end();
+});
+
+test('a password session can log in to an app', async () => {
+  const b = new Browser();
+  // The next unused code becomes valid once the clock reaches the last used step.
+  while (currentStep() < lastStep) await new Promise((r) => setTimeout(r, 1000));
+  await b.api('POST', '/api/auth/password', { username: 'alice', password: 'violet harbour lantern 42', code: totpAt(pwSecret, lastStep + 1) });
+  const verifier = randomBytes(32).toString('base64url');
+  const q = new URLSearchParams({ client_id: clientId, redirect_uri: 'http://localhost:9999/cb', response_type: 'code', scope: 'openid alterego', state: 'p', code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256' });
+  const { res } = await follow(b, await b.req('GET', `/oidc/auth?${q}`));
+  assert.match(await res.text(), /Continue as No. 0002/);
+});
+
+test('the sign-in page offers passkey first, then password, then wallets', async () => {
+  const p = await new Browser().page('/login');
+  const i = (s) => p.text.indexOf(s);
+  assert.ok(i('Sign in with a passkey') > 0 && i('Sign in with a passkey') < i('Username and password') && i('Username and password') < i('EVM wallet'));
+});

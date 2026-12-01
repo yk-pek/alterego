@@ -1,4 +1,5 @@
 /* AlterEgo: a passport office, not a social feed. Ink navy, paper, gold. */
+[hidden] { display: none !important; }
 @font-face { font-family: 'Instrument Serif'; src: url('/static/fonts/instrument-serif-latin-400-normal.woff2') format('woff2'); font-weight: 400; font-style: normal; font-display: swap; }
 @font-face { font-family: 'Instrument Serif'; src: url('/static/fonts/instrument-serif-latin-400-italic.woff2') format('woff2'); font-weight: 400; font-style: italic; font-display: swap; }
 @font-face { font-family: 'Instrument Sans'; src: url('/static/fonts/instrument-sans-latin-400-normal.woff2') format('woff2'); font-weight: 400; font-display: swap; }
@@ -149,3 +150,17 @@ ol.parts li.signed::before { content: '✓'; background: var(--ink); color: var(
   .card-no { font-size: 2.6rem; }
   table.members { font-size: 0.82rem; }
 }
+
+/* sign-in choices */
+.signin { display: flex; flex-direction: column; gap: 0.9rem; margin-top: 1rem; }
+.btn.wide { width: 100%; padding: 0.85em 1em; font-size: 1rem; text-align: center; }
+.signin details.pw { border: 1px solid var(--line); border-radius: 4px; padding: 0.6rem 0.9rem; background: #fff; }
+.signin details.pw[open] summary { margin-bottom: 0.4rem; }
+.signin form.stack { flex-direction: column; align-items: stretch; }
+.signin .or { display: flex; align-items: center; gap: 0.8rem; color: var(--muted); font-size: 0.85rem; }
+.signin .or::before, .signin .or::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+.signin .wallets { display: flex; gap: 0.6rem; margin: 0; }
+.signin .wallets .btn { flex: 1; text-align: center; }
+.totp { border: 1px solid var(--line); border-radius: 6px; background: #fff; padding: 1rem; margin: 0.6rem 0; max-width: 520px; }
+.totp .qr svg { width: 200px; height: 200px; display: block; }
+#sign-in form.stack { max-width: 520px; }

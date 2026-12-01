@@ -25,6 +25,14 @@ Pre-alpha. Runs on Base Sepolia.
 - `/office` the Identity Office: deploy the registry, approve admissions, manage members and the Office, register apps.
 - `/registry` public counts and the contract address. `/developers` how to integrate.
 
+## Signing in to AlterEgo
+
+- **Passkeys** (the default): face, fingerprint or device PIN, through WebAuthn. Added from the card page after signing in with a wallet.
+- **Username and password** with a six-digit code from an authenticator app (TOTP). Passwords are hashed with scrypt; codes can't be reused; 8 wrong tries pause password sign-in for 15 minutes. No email is kept, so a forgotten password is reset by signing in with a passkey or wallet.
+- **A wallet** (EVM or Solana), as before.
+
+Passkeys and passwords only open an AlterEgo session (30 days). Every change to the register still needs a wallet signature, checked by the contract. Adding or removing a way to sign in needs a sign-in from the last 15 minutes.
+
 ## Log in with AlterEgo
 
 Standard OpenID Connect at the site's root (`/.well-known/openid-configuration`). Authorization code flow with PKCE (required); PAR and DPoP supported. Subjects are pairwise per app. Scopes: `openid`, `alterego` (member, standing, level, state), `alterego.number` (member number). Only active members can log in. Apps are registered on the Office page (one host per app).

@@ -12,6 +12,8 @@ import { makeDb } from './lib/db.js';
 import { makeChain, registry, deployRegistry, ABI, bytes32ToSolana, solanaToBytes32 } from './lib/chain.js';
 import { makeRequests, solanaFields, RequestError, pad } from './lib/requests.js';
 import { makeProvider, registerClient } from './lib/oidc.js';
+import { makeCredentials, SCHEMA as CRED_SCHEMA, CredentialError } from './lib/credentials.js';
+import QRCode from 'qrcode';
 import { STANDINGS, STATES, LEVELS } from './lib/typed.js';
 import * as pages from './lib/pages.js';
 
@@ -40,10 +42,11 @@ const cfg = {
 };
 const host = new URL(cfg.publicUrl).host;
 const COOKIE = cfg.publicUrl.startsWith('https://') ? '__Host-alterego' : 'alterego';
-const SESSION_DAYS = 14;
+const SESSION_DAYS = 30;
 
 const db = makeDb(env.DATABASE_URL);
 await db.init();
+await db.query(CRED_SCHEMA);
 
 const chainCtx = makeChain({ rpcUrl: cfg.rpcUrl, chainId: cfg.chainId, networkName: cfg.networkName, relayerKey: env.RELAYER_KEY || undefined });
 cfg.relayer = chainCtx.relayer;
@@ -77,7 +80,18 @@ const getMember = (id) => (reg && id ? cached(`m:${id}`, 15_000, async () => wit
 
 async function resolveUser(session) {
   if (!session) return null;
-  const user = { address: session.address, kind: session.kind, member: null, office: false, owner: false };
+  // Signed in with a passkey or password: the session names the member.
+  if (session.member_id) {
+    const member = reg ? await getMember(session.member_id) : null;
+    const user = { address: null, kind: session.kind, member, office: false, owner: false, actor: `member:${session.member_id}`, since: session.created_at };
+    if (member) {
+      const owner = await cached('owner', 15_000, () => reg.owner());
+      user.owner = member.wallets.includes(owner);
+      for (const w of member.wallets) if (await cached(`o:${w}`, 15_000, () => reg.isOffice(w))) user.office = true;
+    }
+    return user;
+  }
+  const user = { address: session.address, kind: session.kind, member: null, office: false, owner: false, actor: session.address, since: session.created_at };
   if (!reg) {
     user.office = session.kind === 'evm' && session.address === cfg.initialOwner;
     return user;
@@ -167,14 +181,14 @@ app.use(
     const token = readCookie(req, COOKIE);
     req.session = null;
     if (token && /^[A-Za-z0-9_-]{20,64}$/.test(token)) {
-      const { rows } = await db.query('SELECT kind, address FROM sessions WHERE token_hash = $1 AND expires_at > now()', [sha256(token)]);
+      const { rows } = await db.query('SELECT kind, address, member_id, created_at FROM sessions WHERE token_hash = $1 AND expires_at > now()', [sha256(token)]);
       req.session = rows[0] || null;
     }
     try {
       req.user = await resolveUser(req.session);
     } catch (err) {
       console.error('could not read the register', err.shortMessage || err.message);
-      req.user = req.session ? { address: req.session.address, kind: req.session.kind, member: null, office: false, owner: false, chainDown: true } : null;
+      req.user = req.session ? { address: req.session.address, kind: req.session.kind, member: null, office: false, owner: false, actor: req.session.address || `member:${req.session.member_id}`, since: req.session.created_at, chainDown: true } : null;
     }
     next();
   }),
@@ -272,9 +286,7 @@ app.post(
       ok = false;
     }
     if (!ok) throw new HttpError(401, 'That signature does not match the wallet.');
-    const token = randomBytes(32).toString('base64url');
-    await db.query(`INSERT INTO sessions (token_hash, kind, address, expires_at) VALUES ($1, $2, $3, now() + make_interval(days => $4))`, [sha256(token), ch.kind, ch.address, SESSION_DAYS]);
-    setSessionCookie(res, token, SESSION_DAYS * 86400);
+    await startSession(res, { kind: ch.kind, address: ch.address });
     res.json({ ok: true });
   }),
 );
@@ -286,6 +298,122 @@ app.post(
     if (token) await db.query('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
     setSessionCookie(res, '', 0);
     res.json({ ok: true });
+  }),
+);
+
+// ---------- passkeys and passwords ----------
+
+const creds = makeCredentials({ db, rpID: new URL(cfg.publicUrl).hostname, rpName: 'AlterEgo', origin: cfg.publicUrl });
+
+async function startSession(res, { kind, address = null, memberId = null }) {
+  const token = randomBytes(32).toString('base64url');
+  await db.query(
+    `INSERT INTO sessions (token_hash, kind, address, member_id, expires_at) VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))`,
+    [sha256(token), kind, address, memberId, SESSION_DAYS],
+  );
+  setSessionCookie(res, token, SESSION_DAYS * 86400);
+}
+
+/** Changing how you sign in needs a recent sign-in, so a session left open
+ * somewhere can't quietly add its own passkey or password. */
+function requireFresh(req) {
+  const m = requireMember(req);
+  if (!req.user.since || Date.now() - new Date(req.user.since).getTime() > 15 * 60_000) {
+    throw new HttpError(403, 'For your safety, sign out and sign in again (in the last 15 minutes) before changing how you sign in.');
+  }
+  return m;
+}
+
+const memberActive = async (id) => {
+  const m = await getMember(id);
+  if (!m) throw new HttpError(403, 'That sign-in belongs to an entry that no longer exists.');
+  return m;
+};
+
+app.post(
+  '/api/auth/passkey/options',
+  wrap(async (req, res) => {
+    rateLimit(`pk:${req.ip}`, 30, 600_000);
+    res.json(await creds.authenticationOptions());
+  }),
+);
+
+app.post(
+  '/api/auth/passkey/verify',
+  wrap(async (req, res) => {
+    rateLimit(`pkv:${req.ip}`, 30, 600_000);
+    const memberId = await creds.authenticate(req.body?.challengeId, req.body?.response);
+    await memberActive(memberId);
+    await startSession(res, { kind: 'passkey', memberId });
+    res.json({ ok: true });
+  }),
+);
+
+app.post(
+  '/api/auth/password',
+  wrap(async (req, res) => {
+    rateLimit(`pw:${req.ip}`, 20, 600_000);
+    const { username, password, code } = req.body || {};
+    const memberId = await creds.login(username, password, code);
+    await memberActive(memberId);
+    await startSession(res, { kind: 'password', memberId });
+    res.json({ ok: true });
+  }),
+);
+
+app.post(
+  '/api/passkeys/options',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    res.json(await creds.registrationOptions(m.id));
+  }),
+);
+
+app.post(
+  '/api/passkeys/register',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    await creds.register(m.id, req.body?.challengeId, req.body?.response, req.body?.name);
+    res.json({ ok: true, reload: true });
+  }),
+);
+
+app.post(
+  '/api/passkeys/:id/remove',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    await creds.removePasskey(m.id, req.params.id);
+    res.json({ ok: true, reload: true });
+  }),
+);
+
+app.post(
+  '/api/password/start',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    rateLimit(`pws:${m.id}`, 10, 3600_000);
+    const out = await creds.startPassword(m.id, req.body?.username, req.body?.password);
+    const qr = await QRCode.toString(out.uri, { type: 'svg', margin: 1, color: { dark: '#14213d', light: '#ffffff' } });
+    res.json({ username: out.username, secret: out.secret.replace(/(.{4})/g, '$1 ').trim(), qr });
+  }),
+);
+
+app.post(
+  '/api/password/confirm',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    rateLimit(`pwc:${m.id}`, 10, 600_000);
+    await creds.confirmPassword(m.id, req.body?.code);
+    res.json({ ok: true, reload: true });
+  }),
+);
+
+app.post(
+  '/api/password/remove',
+  wrap(async (req, res) => {
+    const m = requireFresh(req);
+    await creds.removePassword(m.id);
+    res.json({ ok: true, reload: true });
   }),
 );
 
@@ -307,8 +435,9 @@ app.get(
     if (!req.user?.member) return res.redirect('/');
     const m = req.user.member;
     const open = await requests.list({ statuses: ['open'], limit: 100 });
-    const mine = open.filter((r) => r.createdBy === req.user.address || r.data.member === m.id || r.data.inviter === m.id);
-    send(res, pages.me({ user: req.user, cfg, requests: mine, inviter: m.invitedBy }));
+    const mine = open.filter((r) => r.createdBy === req.user.actor || r.data.member === m.id || r.data.inviter === m.id);
+    const signIn = { passkeys: await creds.passkeys(m.id), password: await creds.password(m.id), fresh: Boolean(req.user.since && Date.now() - new Date(req.user.since).getTime() < 15 * 60_000) };
+    send(res, pages.me({ user: req.user, cfg, requests: mine, inviter: m.invitedBy, signIn }));
   }),
 );
 
@@ -341,6 +470,14 @@ app.get(
     send(res, pages.registryPage({ user: req.user, cfg, info: await registryInfo() }));
   }),
 );
+
+const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-]+|me|office|r\/[A-Za-z0-9_-]+)?$/.test(n) ? n : '/me');
+
+app.get('/login', (req, res) => {
+  const next = safeNext(req.query.next);
+  if (req.user?.member) return res.redirect(next);
+  send(res, pages.loginPage({ user: req.user, cfg, next }));
+});
 
 app.get('/developers', (req, res) => send(res, pages.developersPage({ user: req.user, cfg })));
 
@@ -396,7 +533,7 @@ app.post(
     rateLimit(`invite:${m.id}`, 20, 3600_000);
     const invitee = evmAddress(req.body?.invitee);
     if (await (await getRegistry()).memberIdOf(invitee)) throw new HttpError(409, 'That wallet already belongs to a member.');
-    await start(res, 'admit', { inviter: m.id, invitee, standing: null }, req.user.address, 'invite');
+    await start(res, 'admit', { inviter: m.id, invitee, standing: null }, req.user.actor, 'invite');
   }),
 );
 
@@ -406,7 +543,7 @@ app.post(
     const m = requireMember(req);
     const wallet = evmAddress(req.body?.wallet);
     if (await (await getRegistry()).memberIdOf(wallet)) throw new HttpError(409, 'That wallet already belongs to a member.');
-    await start(res, 'add_wallet', { member: m.id, wallet }, req.user.address, 'existing');
+    await start(res, 'add_wallet', { member: m.id, wallet }, req.user.actor, 'existing');
   }),
 );
 
@@ -417,7 +554,7 @@ app.post(
     const wallet = evmAddress(req.body?.wallet);
     if (!m.wallets.includes(wallet)) throw new HttpError(400, 'That wallet is not on your entry.');
     if (m.wallets.length < 2) throw new HttpError(400, "Your last wallet can't be removed.");
-    await start(res, 'remove_wallet', { member: m.id, wallet }, req.user.address, 'member');
+    await start(res, 'remove_wallet', { member: m.id, wallet }, req.user.actor, 'member');
   }),
 );
 
@@ -428,7 +565,7 @@ app.post(
     const solana = solAddress(req.body?.solana);
     const r = await getRegistry();
     if (await r.memberIdOfSolana(solanaToBytes32(bs58, solana))) throw new HttpError(409, 'That Solana wallet is already linked to a member.');
-    const created = await requests.create('link_solana', solanaFields({ chainId: cfg.chainId, contract: r.address, member: m.id, solana }), req.user.address);
+    const created = await requests.create('link_solana', solanaFields({ chainId: cfg.chainId, contract: r.address, member: m.id, solana }), req.user.actor);
     res.json({ id: created.id, url: reqUrl(created.id), sign: 'member', solanaText: created.data.solanaText });
   }),
 );
@@ -444,7 +581,7 @@ app.post(
       const m = requireMember(req);
       if (m.id !== owner) throw new HttpError(403, 'That Solana wallet is not on your entry.');
     }
-    await start(res, 'unlink_solana', { member: owner, solana, solana32: solanaToBytes32(bs58, solana) }, req.user.address, 'member');
+    await start(res, 'unlink_solana', { member: owner, solana, solana32: solanaToBytes32(bs58, solana) }, req.user.actor, 'member');
   }),
 );
 
@@ -469,7 +606,7 @@ app.post(
   wrap(async (req, res) => {
     const row = await requests.load(req.params.id);
     if (!row) throw new HttpError(404, 'No such request.');
-    if (!req.user || !(req.user.office || req.user.address === row.created_by)) throw new HttpError(403, 'Only the person who started it, or the Office, can cancel this.');
+    if (!req.user || !(req.user.office || req.user.actor === row.created_by)) throw new HttpError(403, 'Only the person who started it, or the Office, can cancel this.');
     await requests.cancel(row.id);
     res.json({ ok: true, url: reqUrl(row.id) });
   }),
@@ -504,7 +641,7 @@ app.post(
     const invitee = evmAddress(req.body?.invitee);
     const standing = intIn(req.body?.standing ?? 1, STANDINGS, 'standing');
     if (await (await getRegistry()).memberIdOf(invitee)) throw new HttpError(409, 'That wallet already belongs to a member.');
-    await start(res, 'admit', { inviter: 0, invitee, standing }, req.user.address, 'admit');
+    await start(res, 'admit', { inviter: 0, invitee, standing }, req.user.actor, 'admit');
   }),
 );
 
@@ -528,7 +665,7 @@ for (const [field, kind, names, word] of [
       requireOffice(req);
       const member = memberIdParam(req.params.id);
       if (!(await getMember(member))) throw new HttpError(404, 'No such member.');
-      await start(res, kind, { member, [field]: intIn(req.body?.[field], names, word) }, req.user.address, 'office');
+      await start(res, kind, { member, [field]: intIn(req.body?.[field], names, word) }, req.user.actor, 'office');
     }),
   );
 }
@@ -542,7 +679,7 @@ app.post(
     const wallet = evmAddress(req.body?.wallet);
     const other = await (await getRegistry()).memberIdOf(wallet);
     if (other && other !== member) throw new HttpError(409, 'That wallet belongs to another member.');
-    await start(res, 'recover', { member, wallet }, req.user.address, 'office');
+    await start(res, 'recover', { member, wallet }, req.user.actor, 'office');
   }),
 );
 
@@ -557,7 +694,7 @@ app.post(
       const seen = JSON.parse((await db.getMeta('office_seen')) || '[]');
       if (!seen.includes(account)) await db.setMeta('office_seen', JSON.stringify([...seen, account]));
     }
-    await start(res, 'set_office', { account, enabled }, req.user.address, 'owner');
+    await start(res, 'set_office', { account, enabled }, req.user.actor, 'owner');
   }),
 );
 
@@ -567,7 +704,7 @@ app.post(
     requireOffice(req);
     requireOwner(req);
     const newOwner = evmAddress(req.body?.newOwner, 'owner');
-    await start(res, 'transfer_owner', { newOwner }, req.user.address, 'owner');
+    await start(res, 'transfer_owner', { newOwner }, req.user.actor, 'owner');
   }),
 );
 
@@ -602,7 +739,7 @@ app.post(
     // Pairwise subjects are worked out per host, so one app = one host.
     if (new Set(redirectUris.map((u) => new URL(u).host)).size > 1) throw new HttpError(400, 'All redirect URIs must be on the same host. Register one app per site.');
     const postLogout = cleanUris(req.body?.post_logout_redirect_uris, { required: false });
-    const meta = await registerClient(db, { name, redirectUris, postLogoutRedirectUris: postLogout, createdBy: req.user.address });
+    const meta = await registerClient(db, { name, redirectUris, postLogoutRedirectUris: postLogout, createdBy: req.user.actor });
     const ticket = randomBytes(9).toString('base64url');
     await db.setMeta('newclient:' + ticket, JSON.stringify({ client_id: meta.client_id, client_secret: meta.client_secret }));
     res.json({ ok: true, url: `/office?client=${ticket}` });
