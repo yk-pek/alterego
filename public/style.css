@@ -253,3 +253,7 @@ ol.steps > li { margin-bottom: 1.2rem; }
 .status-open { color: #8a5a00; border-color: #c08a2a; }
 form.wide-form { max-width: 640px; flex-direction: column; align-items: stretch; }
 form.wide-form input, form.wide-form textarea { width: 100%; box-sizing: border-box; }
+.agent-box { border-color: #c9a54a; background: #fdf8ea; }
+.copy-wrap { position: relative; }
+.copy-wrap .btn { position: absolute; top: 0.5rem; right: 0.5rem; }
+.copy-wrap pre.code { padding-right: 5rem; }

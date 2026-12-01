@@ -280,6 +280,13 @@
         .then(function (out) { afterSign(el, out); })
         .catch(function (err) { say(el, friendly(err), 'bad'); });
     }
+    if (action === 'copy') {
+      var target = document.getElementById(el.getAttribute('data-target'));
+      var text = target ? target.textContent : '';
+      var done = function () { el.textContent = 'Copied'; setTimeout(function () { el.textContent = 'Copy'; }, 2000); };
+      if (navigator.clipboard) return navigator.clipboard.writeText(text).then(done).catch(function () { say(el, 'Select the text and copy it.', 'bad'); });
+      return say(el, 'Select the text and copy it.', 'bad');
+    }
     if (action === 'app-secret') {
       var conf = el.getAttribute('data-confirm');
       if (conf && !window.confirm(conf)) return;

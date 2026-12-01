@@ -168,6 +168,16 @@ setInterval(() => {
 app.use('/static', express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), 'public'), { maxAge: '1d', index: false }));
 app.get('/registry.abi.json', (req, res) => res.json(ABI));
 const SDK_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sdk', 'node', 'index.js');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// The coding-agent instructions and the Claude skill, for the Developers page.
+app.get('/developers/AGENTS.md', (req, res) => {
+  res.type('text/markdown; charset=utf-8');
+  res.sendFile(path.join(HERE, 'sdk', 'node', 'AGENTS.md'));
+});
+app.get('/developers/SKILL.md', (req, res) => {
+  res.type('text/markdown; charset=utf-8');
+  res.sendFile(path.join(HERE, 'skills', 'integrate-alterego', 'SKILL.md'));
+});
 app.get('/sdk/alterego-express.js', (req, res) => {
   res.type('text/javascript');
   res.setHeader('Content-Disposition', 'attachment; filename="alterego-express.js"');
