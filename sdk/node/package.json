@@ -4,9 +4,23 @@
   "description": "Log in with AlterEgo (the Alternet's official identity) for Node apps. One file, no dependencies.",
   "type": "module",
   "main": "index.js",
-  "exports": { ".": "./index.js" },
-  "files": ["index.js", "README.md"],
-  "engines": { "node": ">=18" },
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "README.md",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "license": "MIT",
-  "keywords": ["alterego", "alternet", "openid-connect", "login", "express"]
+  "keywords": [
+    "alterego",
+    "alternet",
+    "openid-connect",
+    "login",
+    "express"
+  ]
 }
