@@ -108,6 +108,9 @@ export function alterego(options = {}) {
   // The browser goes to AlterEgo's public address; server-to-server calls can
   // use internalUrl (e.g. http://alterego:3000 between silos on one account).
   const toBack = (u) => (internalUrl ? back + new URL(u).pathname : u);
+  // When the settings are read over internalUrl, AlterEgo may describe its own addresses
+  // with that internal name. Anything the browser is sent to must use the public address.
+  const toFront = (u) => { const at = new URL(u); return iss + at.pathname + at.search; };
   let discovery = null;
   let discoveredAt = 0;
   async function config() {
@@ -176,7 +179,7 @@ export function alterego(options = {}) {
       code_challenge: b64url(createHash('sha256').update(verifier).digest()),
       code_challenge_method: 'S256',
     });
-    redirect(res, `${d.authorization_endpoint}?${q}`);
+    redirect(res, `${toFront(d.authorization_endpoint)}?${q}`);
   }
 
   async function callback(req, res, url) {
