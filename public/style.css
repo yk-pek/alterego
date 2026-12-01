@@ -213,7 +213,7 @@ body.bare { background: #fff; }
 .h-feature p { margin: 0; font-size: 0.95rem; color: #3a4256; }
 .h-icon { width: 44px; height: 44px; border-radius: 10px; background: var(--ink); color: #e0c27a; display: grid; place-items: center; }
 .h-status { font-size: 0.78rem; color: #6b5014; }
-.h-services { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.9rem; margin: 1.2rem 0 2.5rem; }
+.h-services { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 0.9rem; margin: 1.2rem 0 2.5rem; }
 .h-service { border: 1px solid #e3dccb; border-radius: 10px; padding: 1.1rem 1rem; display: flex; flex-direction: column; gap: 0.4rem; text-decoration: none; color: var(--text); background: #fff; }
 a.h-service:hover { border-color: var(--ink); }
 .h-service strong { color: var(--ink); }
