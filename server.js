@@ -875,6 +875,17 @@ app.listen(PORT, () => console.log(`AlterEgo on ${cfg.publicUrl} (port ${PORT});
   } catch (err) {
     console.error('chain NOT reachable:', err.shortMessage || err.message);
   }
+  // Can apps reach AlterEgo server-to-server? Check the public address (which
+  // may sit behind the Alternet checkpoint) and the private silo network.
+  for (const url of [`${cfg.publicUrl}/.well-known/openid-configuration`, 'http://alterego:3000/health', 'http://library:3000/']) {
+    try {
+      const r = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8000) });
+      const body = (await r.text()).slice(0, 90).replace(/\s+/g, ' ');
+      console.log(`reach ${url}: ${r.status} ${r.headers.get('content-type') || ''} ${r.headers.get('location') || ''} | ${body}`);
+    } catch (err) {
+      console.log(`reach ${url}: failed (${err.cause?.code || err.name}: ${err.cause?.message || err.message})`);
+    }
+  }
 })();
 
 export { app };
