@@ -419,15 +419,9 @@ app.post(
 
 // ---------- pages ----------
 
-app.get(
-  '/',
-  wrap(async (req, res) => {
-    let stats = null;
-    if (reg) stats = { members: await cached('count', 30_000, () => reg.memberCount()).catch(() => null) };
-    if (stats && stats.members === null) stats = null;
-    send(res, pages.home({ user: req.user, cfg, stats }));
-  }),
-);
+app.get('/', (req, res) => send(res, pages.home({ user: req.user, cfg })));
+
+app.get('/privacy', (req, res) => send(res, pages.privacyPage({ user: req.user })));
 
 app.get(
   '/me',

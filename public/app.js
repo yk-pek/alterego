@@ -288,6 +288,15 @@
     }
   });
 
+  // A link to a question (#invitation) opens it.
+  function openTarget() {
+    var id = decodeURIComponent(location.hash.slice(1));
+    var el = id && document.getElementById(id);
+    if (el && el.tagName === 'DETAILS') el.open = true;
+  }
+  window.addEventListener('hashchange', openTarget);
+  document.addEventListener('DOMContentLoaded', openTarget);
+
   document.addEventListener('submit', function (event) {
     var form = event.target;
     var action = form.getAttribute('data-action');
