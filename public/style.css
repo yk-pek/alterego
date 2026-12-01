@@ -237,3 +237,19 @@ a.h-service:hover { border-color: var(--ink); }
 .phone-label { padding: 0 0.9rem; font-size: 0.7rem; color: #4b5263; }
 .phone-row { margin: 0.4rem 0.75rem 0; background: #fff; border-radius: 10px; padding: 0.65rem 0.8rem; font-size: 0.74rem; color: var(--ink); }
 @media (max-width: 600px) { .h-hero-art { display: none; } .h-hero-in { padding-top: 2.5rem; padding-bottom: 2.5rem; } }
+
+/* developers */
+.dev-hero { margin: 0.5rem 0 1.6rem; }
+.dev-hero .lede { font-size: 1.1rem; max-width: 44em; }
+pre.code { background: #0f1a33; color: #e8e3d4; border-radius: 6px; padding: 0.9rem 1rem; overflow-x: auto; font: 0.8rem/1.55 var(--mono); margin: 0.6rem 0 1rem; }
+pre.code code { background: none; padding: 0; color: inherit; word-break: normal; white-space: pre; }
+ol.steps { padding-left: 1.3rem; }
+ol.steps > li { margin-bottom: 1.2rem; }
+.prose table code { word-break: normal; }
+.alterego-button { display: inline-flex; align-items: center; gap: 10px; background: #14213d; color: #fff; text-decoration: none; font: 600 15px/1 var(--sans); padding: 12px 18px 12px 14px; border-radius: 6px; }
+.alterego-button:hover { background: #24365e; color: #fff; }
+.app-row { border: 1px solid var(--line); border-radius: 6px; background: #fff; padding: 0.9rem 1rem; margin: 0.8rem 0; }
+.app-head { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.4rem; }
+.status-open { color: #8a5a00; border-color: #c08a2a; }
+form.wide-form { max-width: 640px; flex-direction: column; align-items: stretch; }
+form.wide-form input, form.wide-form textarea { width: 100%; box-sizing: border-box; }

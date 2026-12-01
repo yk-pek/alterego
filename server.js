@@ -14,6 +14,9 @@ import { makeRequests, solanaFields, RequestError, pad } from './lib/requests.js
 import { makeProvider, registerClient } from './lib/oidc.js';
 import { makeCredentials, SCHEMA as CRED_SCHEMA, CredentialError } from './lib/credentials.js';
 import QRCode from 'qrcode';
+import { makeApps, SCHEMA as APPS_SCHEMA, AppError, DEMO } from './lib/apps.js';
+import { alterego } from './sdk/node/index.js';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { STANDINGS, STATES, LEVELS } from './lib/typed.js';
 import * as pages from './lib/pages.js';
 
@@ -47,6 +50,7 @@ const SESSION_DAYS = 30;
 const db = makeDb(env.DATABASE_URL);
 await db.init();
 await db.query(CRED_SCHEMA);
+await db.query(APPS_SCHEMA);
 
 const chainCtx = makeChain({ rpcUrl: cfg.rpcUrl, chainId: cfg.chainId, networkName: cfg.networkName, relayerKey: env.RELAYER_KEY || undefined });
 cfg.relayer = chainCtx.relayer;
@@ -163,14 +167,55 @@ setInterval(() => {
 // Static files (fonts, styles, the wallet script).
 app.use('/static', express.static(path.join(path.dirname(fileURLToPath(import.meta.url)), 'public'), { maxAge: '1d', index: false }));
 app.get('/registry.abi.json', (req, res) => res.json(ABI));
+const SDK_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sdk', 'node', 'index.js');
+app.get('/sdk/alterego-express.js', (req, res) => {
+  res.type('text/javascript');
+  res.setHeader('Content-Disposition', 'attachment; filename="alterego-express.js"');
+  res.sendFile(SDK_FILE);
+});
 
 // The OpenID provider handles its own routes; mounted before body parsers.
 const provider = await makeProvider({ db, issuer: cfg.publicUrl, getMember });
 const oidcCallback = provider.callback();
+const apps = makeApps(db);
+await apps.seedDemo();
+
+// "Try it" on the Developers page: AlterEgo logs in to itself with the same
+// package other apps use, as a built-in app.
+const TRY_ID = 'alterego-try';
+const trySecret = await db.metaOnce('try_client_secret', () => randomBytes(32).toString('base64url'));
+await db.query(
+  `INSERT INTO oidc_clients (client_id, name, metadata, created_by, status, description)
+   VALUES ($1, 'AlterEgo: try it', $2, 'system', 'approved', 'Built-in: the Try it page on Developers.')
+   ON CONFLICT (client_id) DO UPDATE SET metadata = EXCLUDED.metadata, status = 'approved', disabled = false`,
+  [TRY_ID, {
+    client_id: TRY_ID, client_secret: trySecret, client_name: 'AlterEgo: try it',
+    redirect_uris: [`${cfg.publicUrl}/developers/try/callback`], post_logout_redirect_uris: [`${cfg.publicUrl}/developers/try`],
+    grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'client_secret_basic', subject_type: 'pairwise',
+  }],
+);
+const direct = new Agent();
+const tryLogin = alterego({
+  clientId: TRY_ID,
+  clientSecret: trySecret,
+  baseUrl: cfg.publicUrl,
+  issuer: cfg.publicUrl,
+  internalUrl: `http://127.0.0.1:${PORT}`,
+  scope: 'openid alterego alterego.number',
+  paths: { login: '/developers/try/login', callback: '/developers/try/callback', logout: '/developers/try/logout' },
+  cookieName: 'ae_try',
+  sessionDays: 1,
+  afterLogin: '/developers/try',
+  afterLogout: '/developers/try',
+  // Talk to ourselves directly, not through the outbound proxy.
+  fetch: (url, opts) => undiciFetch(url, { ...opts, dispatcher: direct }),
+});
 app.use((req, res, next) => {
   if (req.path.startsWith('/oidc/') || req.path === '/.well-known/openid-configuration') return oidcCallback(req, res);
   next();
 });
+
+app.use((req, res, next) => (req.path.startsWith('/developers/try') ? tryLogin(req, res, next) : next()));
 
 app.use(express.json({ limit: '64kb' }));
 app.use(express.urlencoded({ extended: false, limit: '16kb' }));
@@ -465,7 +510,7 @@ app.get(
   }),
 );
 
-const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-]+|me|office|r\/[A-Za-z0-9_-]+)?$/.test(n) ? n : '/me');
+const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-]+|me|office|developers\/apps|r\/[A-Za-z0-9_-]+)?$/.test(n) ? n : '/me');
 
 app.get('/login', (req, res) => {
   const next = safeNext(req.query.next);
@@ -476,7 +521,68 @@ app.get('/login', (req, res) => {
   send(res, pages.loginPage({ user: req.user, cfg, next }));
 });
 
-app.get('/developers', (req, res) => send(res, pages.developersPage({ user: req.user, cfg })));
+app.get('/developers', (req, res) => send(res, pages.developersPage({ user: req.user, cfg, demo: DEMO })));
+
+app.get('/developers/try', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  send(res, pages.tryPage({ user: req.user, cfg, result: req.alterego, error: typeof req.query.alterego_error === 'string' ? req.query.alterego_error : null }));
+});
+
+app.get(
+  '/developers/apps',
+  wrap(async (req, res) => {
+    if (!req.user?.member) return res.redirect('/login?next=/developers/apps');
+    send(res, pages.appsPage({ user: req.user, cfg, apps: await apps.listMine(req.user.member.id) }));
+  }),
+);
+
+app.post(
+  '/api/apps',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    rateLimit(`apps:${m.id}`, 10, 3600_000);
+    const b = req.body || {};
+    await apps.request({ memberId: m.id, actor: req.user.actor, name: b.name, description: b.description, redirectUris: b.redirect_uris, postLogoutUris: b.post_logout_redirect_uris });
+    res.json({ ok: true, url: '/developers/apps' });
+  }),
+);
+
+app.post(
+  '/api/apps/:id/secret',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ secret: await apps.revealSecret(req.params.id, m.id) });
+  }),
+);
+
+app.post(
+  '/api/apps/:id/rotate',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    rateLimit(`rotate:${m.id}`, 10, 3600_000);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ secret: await apps.rotateSecret(req.params.id, m.id) });
+  }),
+);
+
+app.post(
+  '/api/apps/:id/withdraw',
+  wrap(async (req, res) => {
+    const m = requireMember(req);
+    await apps.withdraw(req.params.id, m.id);
+    res.json({ ok: true, reload: true });
+  }),
+);
+
+app.post(
+  '/api/office/apps/:id/review',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await apps.review(req.params.id, req.body?.decision === 'approve', req.user.actor, req.body?.note);
+    res.json({ ok: true, reload: true });
+  }),
+);
 
 app.get(
   '/office',
@@ -490,7 +596,7 @@ app.get(
         .catch(() => null);
     }
     const waiting = reg ? await requests.list({ statuses: ['open'], limit: 100 }) : [];
-    const { rows: clients } = await db.query('SELECT * FROM oidc_clients ORDER BY created_at DESC');
+    const clients = await apps.listAll();
     const { rows: log } = await db.query('SELECT * FROM txlog ORDER BY id DESC LIMIT 30');
     const offices = reg ? await officeList() : [];
     let newClient = null;
@@ -747,8 +853,7 @@ app.post(
   '/api/office/clients/:id/disable',
   wrap(async (req, res) => {
     requireOffice(req);
-    await db.query('UPDATE oidc_clients SET disabled = true WHERE client_id = $1', [req.params.id]);
-    await db.query(`DELETE FROM oidc_payloads WHERE payload->>'clientId' = $1`, [req.params.id]);
+    await apps.disable(req.params.id);
     res.json({ ok: true, reload: true });
   }),
 );

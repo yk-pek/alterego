@@ -187,7 +187,7 @@ test('the Office registers an app', async () => {
 
 async function follow(b, res) {
   let loc = res.headers.get('location');
-  while (loc && !loc.startsWith('http://localhost:9999')) {
+  while (loc && !loc.startsWith('http://localhost:9999') && !loc.startsWith('http://localhost:4100')) {
     res = await b.req('GET', loc);
     if (res.status >= 300 && res.status < 400) loc = res.headers.get('location');
     else return { res, loc: null };
@@ -332,4 +332,132 @@ test('the sign-in page offers passkey first, then password, then wallets', async
   const p = await new Browser().page('/login');
   const i = (s) => p.text.indexOf(s);
   assert.ok(i('Sign in with a passkey') > 0 && i('Sign in with a passkey') < i('Username and password') && i('Username and password') < i('EVM wallet'));
+});
+
+// ---------- apps registered by members, the package, Try it ----------
+import http from 'node:http';
+import expressLib from 'express';
+import { alterego as aeMiddleware } from '../sdk/node/index.js';
+
+let appId, appSecret, appServer;
+test('a member registers an app; it waits for the Office; the secret is shown once', async () => {
+  await ab.api('POST', '/api/apps', { name: 'Test Forum', description: 'For testing', redirect_uris: 'http://localhost:4100/auth/callback' });
+  let page = await ab.page('/developers/apps');
+  assert.match(page.text, /Waiting for the Office/);
+  appId = (await ob.page('/office')).text.match(/\/api\/office\/apps\/(ae_[A-Za-z0-9_-]+)\/review/)[1];
+  // Not usable before approval.
+  const q = new URLSearchParams({ client_id: appId, redirect_uri: 'http://localhost:4100/auth/callback', response_type: 'code', scope: 'openid', code_challenge: 'x'.repeat(43), code_challenge_method: 'S256' });
+  const res = await ab.req('GET', `/oidc/auth?${q}`);
+  assert.ok(res.status >= 400 || /error/.test(res.headers.get('location') || ''), 'pending app must not work');
+  await assert.rejects(new Browser().api('POST', `/api/office/apps/${appId}/review`, { decision: 'approve' }), /404|Not found/);
+  await ob.api('POST', `/api/office/apps/${appId}/review`, { decision: 'approve', note: 'ok' });
+  appSecret = (await ab.api('POST', `/api/apps/${appId}/secret`, {})).secret;
+  assert.ok(appSecret.length > 30);
+  await assert.rejects(ab.api('POST', `/api/apps/${appId}/secret`, {}), /already been shown/);
+  // Someone else can't read it.
+  await assert.rejects(ob.api('POST', `/api/apps/${appId}/rotate`, {}), /No such app/);
+  const rotated = (await ab.api('POST', `/api/apps/${appId}/rotate`, {})).secret;
+  assert.notEqual(rotated, appSecret);
+  appSecret = rotated;
+  page = await ab.page('/developers/apps');
+  assert.match(page.text, /Approved/);
+});
+
+test('the package logs a member in to an app and enforces standing', async () => {
+  const app = expressLib();
+  const ae = aeMiddleware({ clientId: appId, clientSecret: appSecret, baseUrl: 'http://localhost:4100', issuer: BASE, cookieName: 'forum' });
+  app.use(ae);
+  app.get('/whoami', (req, res) => res.json(req.alterego));
+  app.get('/members', ae.require(), (req, res) => res.send('members only'));
+  app.get('/vote', ae.require({ standing: ['citizen', 'founder'] }), (req, res) => res.send('ballot'));
+  appServer = http.createServer(app).listen(4100);
+  await new Promise((r) => appServer.once('listening', r));
+
+  // Not logged in: /members sends you to log in.
+  let r = await ab.req('GET', 'http://localhost:4100/members');
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), '/auth/login?returnTo=%2Fmembers');
+
+  // Log in: app → AlterEgo → consent → back to the app.
+  r = await ab.req('GET', 'http://localhost:4100/auth/login?returnTo=/members');
+  let loc = r.headers.get('location');
+  assert.ok(loc.startsWith(BASE + '/oidc/auth?'));
+  r = await ab.req('GET', loc);
+  loc = r.headers.get('location');
+  r = await ab.req('GET', loc);
+  const text = await r.text();
+  assert.match(text, /Test Forum wants to know you are a member/);
+  // Alice already has an AlterEgo session, so she may go straight to consent.
+  let step = text.match(/\/interaction\/([^/"]+)\/(login|consent)/);
+  let consentText = text;
+  if (step[2] === 'login') {
+    const { res: p2 } = await follow(ab, await ab.req('POST', `/interaction/${step[1]}/login`, { form: {} }));
+    consentText = await p2.text();
+  }
+  const uid2 = consentText.match(/\/interaction\/([^/"]+)\/consent/)[1];
+  const fin = await follow(ab, await ab.req('POST', `/interaction/${uid2}/consent`, { form: {} }));
+  assert.ok(fin.loc && fin.loc.startsWith('http://localhost:4100/auth/callback?'), 'back to the app: ' + fin.loc);
+  r = await ab.req('GET', fin.loc);
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), '/members');
+
+  const me = await (await ab.req('GET', 'http://localhost:4100/whoami')).json();
+  assert.equal(me.standing, 'builder');
+  assert.equal(me.state, 'active');
+  assert.equal(me.number, null);
+  assert.ok(me.id && me.id !== '2');
+  assert.equal(await (await ab.req('GET', 'http://localhost:4100/members')).text(), 'members only');
+  assert.equal((await ab.req('GET', 'http://localhost:4100/vote')).status, 403);
+
+  // A forged cookie is ignored.
+  const fake = new Browser();
+  fake.jar.set('forum', Buffer.from(JSON.stringify({ id: 'x', standing: 'founder' })).toString('base64url') + '.AAAA');
+  assert.equal(await (await fake.req('GET', 'http://localhost:4100/whoami')).text(), 'null');
+
+  // Log out of the app.
+  r = await ab.req('GET', 'http://localhost:4100/auth/logout');
+  assert.equal(r.status, 302);
+  assert.equal(await (await ab.req('GET', 'http://localhost:4100/whoami')).text(), 'null');
+});
+
+test('a callback with a wrong state is refused', async () => {
+  const b = new Browser();
+  const r = await b.req('GET', 'http://localhost:4100/auth/callback?code=abc&state=nope');
+  assert.equal(r.status, 400);
+});
+
+test('withdrawn apps stop working', async () => {
+  await ab.api('POST', `/api/apps/${appId}/withdraw`, {});
+  const r = await ab.req('GET', 'http://localhost:4100/auth/login');
+  const loc = r.headers.get('location');
+  const r2 = await ab.req('GET', loc);
+  assert.ok(r2.status >= 400 || /error=/.test(r2.headers.get('location') || ''));
+  appServer.close();
+});
+
+test('Try it: AlterEgo logs in to itself with the package and shows the result', async () => {
+  let r = await ab.req('GET', '/developers/try/login');
+  let { res, loc } = await follow(ab, r);
+  let text = await res.text();
+  const uid = text.match(/\/interaction\/([^/"]+)\/(login|consent)/);
+  if (uid[2] === 'login') {
+    ({ res } = await follow(ab, await ab.req('POST', `/interaction/${uid[1]}/login`, { form: {} })));
+    text = await res.text();
+  }
+  const uid2 = text.match(/\/interaction\/([^/"]+)\/consent/)[1];
+  r = await ab.req('POST', `/interaction/${uid2}/consent`, { form: {} });
+  ({ res } = await follow(ab, r));
+  const page = await ab.page('/developers/try');
+  assert.match(page.text, /&quot;standing&quot;: &quot;builder&quot;/);
+  assert.match(page.text, /&quot;number&quot;: 2/);
+});
+
+test('the developer guide and the package file are public', async () => {
+  const b = new Browser();
+  const g = await b.page('/developers');
+  assert.match(g.text, /npm install github:yk-pek\/alterego#sdk/);
+  assert.match(g.text, /alterego-demo/);
+  const f = await b.req('GET', '/sdk/alterego-express.js');
+  assert.equal(f.status, 200);
+  assert.match(await f.text(), /export function alterego/);
 });

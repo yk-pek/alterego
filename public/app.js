@@ -280,6 +280,23 @@
         .then(function (out) { afterSign(el, out); })
         .catch(function (err) { say(el, friendly(err), 'bad'); });
     }
+    if (action === 'app-secret') {
+      var conf = el.getAttribute('data-confirm');
+      if (conf && !window.confirm(conf)) return;
+      return api('POST', el.getAttribute('data-endpoint'), {})
+        .then(function (out) {
+          var box = el.closest('[data-secret-box]');
+          box.textContent = '';
+          var c = document.createElement('code');
+          c.textContent = out.secret;
+          var note = document.createElement('p');
+          note.className = 'small warn';
+          note.textContent = 'Copy this now and put it in your app\u2019s secrets. It won\u2019t be shown again.';
+          box.appendChild(c);
+          box.appendChild(note);
+        })
+        .catch(function (err) { say(el, friendly(err), 'bad'); });
+    }
     if (action === 'cancel') {
       if (!window.confirm(el.getAttribute('data-confirm') || 'Cancel?')) return;
       return api('POST', '/api/requests/' + el.getAttribute('data-request') + '/cancel', {})
@@ -331,8 +348,10 @@
         .catch(function (err) { say(form, friendly(err), 'bad'); });
     }
     if (action === 'post-form') {
+      var body = fieldsFromForm(form);
+      if (event.submitter && event.submitter.name) body[event.submitter.name] = event.submitter.value;
       say(form, 'Working…');
-      return api('POST', form.getAttribute('data-endpoint'), fieldsFromForm(form))
+      return api('POST', form.getAttribute('data-endpoint'), body)
         .then(function (out) { if (out.url) location.href = out.url; else location.reload(); })
         .catch(function (err) { say(form, friendly(err), 'bad'); });
     }
