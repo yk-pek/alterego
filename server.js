@@ -470,6 +470,9 @@ const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-
 app.get('/login', (req, res) => {
   const next = safeNext(req.query.next);
   if (req.user?.member) return res.redirect(next);
+  // Signed in but not a member (yet): the home page explains what to do next,
+  // including setting up the registry for the initial owner.
+  if (req.user) return res.redirect('/');
   send(res, pages.loginPage({ user: req.user, cfg, next }));
 });
 
