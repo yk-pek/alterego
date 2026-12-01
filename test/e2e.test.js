@@ -461,3 +461,81 @@ test('the developer guide and the package file are public', async () => {
   assert.equal(f.status, 200);
   assert.match(await f.text(), /export function alterego/);
 });
+
+// ---------- applying to join ----------
+
+import { generatePrivateKey } from 'viem/accounts';
+const applicant = privateKeyToAccount(generatePrivateKey());
+const applicant2 = privateKeyToAccount(generatePrivateKey());
+const pb = new Browser(); // the applicant
+const FORM = { name: 'Pat Example', about: 'I want to build a ballot app.', work: 'https://github.com/example', contact: 'pat@example.com' };
+
+test('anyone can see how to apply; applying needs a wallet sign-in', async () => {
+  const p = await new Browser().page('/apply');
+  assert.equal(p.status, 200);
+  assert.match(p.text, /Sign in with your wallet to apply/);
+  await assert.rejects(new Browser().api('POST', '/api/apply', FORM), /401/);
+});
+
+test('an applicant applies, can change it, and can only have one open application', async () => {
+  await pb.signIn(applicant);
+  assert.match((await pb.page('/apply')).text, /Send my application/);
+  await assert.rejects(pb.api('POST', '/api/apply', { ...FORM, contact: '' }), /reach you is needed/);
+  await pb.api('POST', '/api/apply', FORM);
+  await assert.rejects(pb.api('POST', '/api/apply', FORM), /already have an application/);
+  await pb.api('POST', '/api/apply/update', { ...FORM, about: 'I want to build a ballot app, and help with the Library.' });
+  const p = await pb.page('/apply');
+  assert.match(p.text, /with the Identity Office/);
+  assert.match(p.text, /help with the Library/);
+  // The applicant isn't shown who vouched, and can't reach the Office.
+  assert.equal((await pb.page('/office')).status, 404);
+});
+
+test('approval needs two vouches from the Office; the approver signs the admission', async () => {
+  const office = await ob.page('/office');
+  assert.match(office.text, /1 to review/);
+  const id = office.text.match(/id="application-([A-Za-z0-9_-]+)"/)[1];
+  assert.match(office.text, /0\/2 vouches/);
+  await assert.rejects(pb.api('POST', `/api/office/applications/${id}/vouch`, {}), /404/);
+  // The owner tries to approve alone: their vouch is kept, but two are needed.
+  await assert.rejects(ob.api('POST', `/api/office/applications/${id}/approve`, { standing: 2 }), /needs 2 vouches/);
+  assert.match((await ob.page('/office')).text, /1\/2 vouches/);
+  await assert.rejects(ob.api('POST', `/api/office/applications/${id}/vouch`, {}), /already vouched/);
+  // Alice (also in the Office) vouches; now the owner approves as Citizen.
+  const alicesBrowser = new Browser();
+  await alicesBrowser.signIn(alice);
+  await alicesBrowser.api('POST', `/api/office/applications/${id}/vouch`, { note: 'Met at the meetup' });
+  const r = await ob.api('POST', `/api/office/applications/${id}/approve`, { standing: 2 });
+  assert.equal(r.sign, 'admit');
+  await signPart(ob, owner, r.id, 'admit');
+  // The applicant sees the approval and accepts.
+  const p = await pb.page('/apply');
+  assert.match(p.text, /been approved/);
+  assert.match(p.text, new RegExp(`/r/${r.id}`));
+  const done = await signPart(pb, applicant, r.id, 'accept');
+  assert.equal(done.status, 'done');
+  await new Promise((ok) => setTimeout(ok, 16_000)); // let the membership cache expire
+  const me = await pb.page('/me');
+  assert.equal(me.status, 200);
+  assert.match(me.text, /Citizen/);
+  const closed = await ob.page('/office');
+  assert.match(closed.text, /Admitted · No\. /);
+});
+
+test('a declined applicant sees the message and can apply again; withdrawing works', async () => {
+  const b = new Browser();
+  await b.signIn(applicant2);
+  await b.api('POST', '/api/apply', { ...FORM, name: 'Second Person' });
+  const office = await ob.page('/office');
+  const id = [...office.text.matchAll(/id="application-([A-Za-z0-9_-]+)"/g)].map((m) => m[1]).pop();
+  await ob.api('POST', `/api/office/applications/${id}/note`, { text: 'Nobody knows them yet' });
+  assert.match((await ob.page('/office')).text, /Nobody knows them yet/);
+  await ob.api('POST', `/api/office/applications/${id}/decline`, { message: 'Come to a meetup first.' });
+  const p = await b.page('/apply');
+  assert.match(p.text, /not approved/);
+  assert.match(p.text, /Come to a meetup first/);
+  assert.doesNotMatch(p.text, /Nobody knows them yet/);
+  await b.api('POST', '/api/apply', { ...FORM, name: 'Second Person' });
+  await b.api('POST', '/api/apply/withdraw', {});
+  assert.match((await b.page('/apply')).text, /Send my application/);
+});

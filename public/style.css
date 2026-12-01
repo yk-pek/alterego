@@ -257,3 +257,15 @@ form.wide-form input, form.wide-form textarea { width: 100%; box-sizing: border-
 .copy-wrap { position: relative; }
 .copy-wrap .btn { position: absolute; top: 0.5rem; right: 0.5rem; }
 .copy-wrap pre.code { padding-right: 5rem; }
+
+/* Applying: the four steps */
+.steps { list-style: none; counter-reset: step; padding: 0; margin: 1.25rem 0; display: grid; gap: .6rem; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 2rem 1fr; column-gap: .75rem; align-items: start; color: #5b6475; }
+.steps li::before { content: counter(step); grid-row: span 2; width: 2rem; height: 2rem; border-radius: 50%; display: grid; place-items: center; font-weight: 600; border: 2px solid #c9cfda; background: #fff; }
+.steps li strong { color: #14213d; }
+.steps li span { font-size: .92rem; }
+.steps li.done::before { content: '✓'; background: #1f7a4d; border-color: #1f7a4d; color: #fff; }
+.steps li.now::before { border-color: #14213d; background: #14213d; color: #fff; }
+.steps li.now strong { text-decoration: underline; text-underline-offset: 3px; }
+.pre { white-space: pre-wrap; }
+.app-actions { display: grid; gap: .5rem; margin-top: .5rem; }

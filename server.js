@@ -15,6 +15,7 @@ import { makeProvider, registerClient } from './lib/oidc.js';
 import { makeCredentials, SCHEMA as CRED_SCHEMA, CredentialError } from './lib/credentials.js';
 import QRCode from 'qrcode';
 import { makeApps, SCHEMA as APPS_SCHEMA, AppError, DEMO } from './lib/apps.js';
+import { makeApplications, SCHEMA as APPLICATIONS_SCHEMA, ApplicationError } from './lib/applications.js';
 import { alterego } from './sdk/node/index.js';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { STANDINGS, STATES, LEVELS } from './lib/typed.js';
@@ -51,6 +52,7 @@ const db = makeDb(env.DATABASE_URL);
 await db.init();
 await db.query(CRED_SCHEMA);
 await db.query(APPS_SCHEMA);
+await db.query(APPLICATIONS_SCHEMA);
 
 const chainCtx = makeChain({ rpcUrl: cfg.rpcUrl, chainId: cfg.chainId, networkName: cfg.networkName, relayerKey: env.RELAYER_KEY || undefined });
 cfg.relayer = chainCtx.relayer;
@@ -112,6 +114,10 @@ async function resolveUser(session) {
 }
 
 const requests = makeRequests({ db, getRegistry, chainCtx, onChange: clearCache });
+const applications = makeApplications({ db, requests });
+// How many people in the Office must vouch before an application can be
+// approved (never more than there are Office wallets).
+const VOUCHES = Math.max(1, Number(process.env.APPLICATION_VOUCHES) || 2);
 
 // ---------- app ----------
 
@@ -547,7 +553,7 @@ app.get(
   }),
 );
 
-const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-]+|me|office|developers\/apps|r\/[A-Za-z0-9_-]+)?$/.test(n) ? n : '/me');
+const safeNext = (n) => (typeof n === 'string' && /^\/(interaction\/[A-Za-z0-9_-]+|me|office|apply|developers\/apps|r\/[A-Za-z0-9_-]+)?$/.test(n) ? n : '/me');
 
 app.get('/login', (req, res) => {
   const next = safeNext(req.query.next);
@@ -644,7 +650,13 @@ app.get(
         await db.query('DELETE FROM meta WHERE key = $1', ['newclient:' + req.query.client]);
       }
     }
-    send(res, pages.officePage({ user: req.user, cfg, info, waiting, members: info.members || [], clients, log, offices, newClient }));
+    const apply = {
+      open: await applications.list(['pending', 'approved']),
+      recent: await applications.recent(15),
+      needed: Math.min(VOUCHES, Math.max(1, offices.length)),
+      me: voucherKey(req.user),
+    };
+    send(res, pages.officePage({ user: req.user, cfg, info, waiting, members: info.members || [], clients, log, offices, newClient, apply }));
   }),
 );
 
@@ -749,6 +761,110 @@ app.post(
     if (!req.user || !(req.user.office || req.user.actor === row.created_by)) throw new HttpError(403, 'Only the person who started it, or the Office, can cancel this.');
     await requests.cancel(row.id);
     res.json({ ok: true, url: reqUrl(row.id) });
+  }),
+);
+
+// ---------- applying to join ----------
+
+const voucherKey = (user) => (user?.member ? `member:${user.member.id}` : user?.address || null);
+
+/** The applicant: signed in with an EVM wallet that isn't in the register. */
+function requireApplicant(req) {
+  if (!req.user) throw new HttpError(401, 'Sign in with your wallet first.');
+  if (req.user.member) throw new HttpError(409, 'You are already a member.');
+  if (req.user.kind !== 'evm' || !req.user.address) throw new HttpError(400, 'Apply with an EVM wallet (such as MetaMask or Rabby). Your acceptance is signed with it.');
+  return req.user.address;
+}
+
+app.get(
+  '/apply',
+  wrap(async (req, res) => {
+    const u = req.user;
+    const application = u?.address && u.kind === 'evm' && !u.member ? await applications.latestFor(u.address) : null;
+    res.setHeader('Cache-Control', 'no-store');
+    send(res, pages.applyPage({ user: u, cfg, application, edit: req.query.edit === '1' }));
+  }),
+);
+
+app.post(
+  '/api/apply',
+  wrap(async (req, res) => {
+    const address = requireApplicant(req);
+    rateLimit(`apply:${req.ip}`, 10, 3600_000);
+    if (!reg) throw new HttpError(503, 'The register is not open yet.');
+    await applications.submit(address, req.body || {});
+    res.json({ ok: true, url: '/apply' });
+  }),
+);
+
+app.post(
+  '/api/apply/update',
+  wrap(async (req, res) => {
+    const address = requireApplicant(req);
+    rateLimit(`apply:${req.ip}`, 20, 3600_000);
+    await applications.update(address, req.body || {});
+    res.json({ ok: true, url: '/apply' });
+  }),
+);
+
+app.post(
+  '/api/apply/withdraw',
+  wrap(async (req, res) => {
+    await applications.withdraw(requireApplicant(req));
+    res.json({ ok: true, url: '/apply' });
+  }),
+);
+
+app.post(
+  '/api/office/applications/:id/vouch',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await applications.vouch(req.params.id, req.user, req.body?.note);
+    res.json({ ok: true, url: `/office#application-${req.params.id}` });
+  }),
+);
+
+app.post(
+  '/api/office/applications/:id/unvouch',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await applications.unvouch(req.params.id, req.user);
+    res.json({ ok: true, url: `/office#application-${req.params.id}` });
+  }),
+);
+
+app.post(
+  '/api/office/applications/:id/note',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await applications.note(req.params.id, req.user, req.body?.text);
+    res.json({ ok: true, url: `/office#application-${req.params.id}` });
+  }),
+);
+
+app.post(
+  '/api/office/applications/:id/approve',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    const r = await getRegistry();
+    const standing = intIn(req.body?.standing ?? 2, STANDINGS, 'standing');
+    const needed = Math.min(VOUCHES, Math.max(1, (await officeList()).length));
+    const { request } = await applications.approve(req.params.id, req.user, {
+      standing,
+      needed,
+      isMember: async (a) => Boolean(await r.memberIdOf(a)),
+    });
+    // The browser signs the Office's part straight away.
+    res.json({ id: request.id, url: reqUrl(request.id), sign: 'admit' });
+  }),
+);
+
+app.post(
+  '/api/office/applications/:id/decline',
+  wrap(async (req, res) => {
+    requireOffice(req);
+    await applications.decline(req.params.id, req.user, req.body?.message);
+    res.json({ ok: true, url: '/office#applications' });
   }),
 );
 
@@ -987,7 +1103,7 @@ app.use((req, res) => {
 
 app.use((err, req, res, next) => {
   const status = err.status || err.statusCode || 500;
-  const expose = err.expose || err instanceof HttpError || err instanceof RequestError;
+  const expose = err.expose || err instanceof HttpError || err instanceof RequestError || err instanceof ApplicationError;
   const message = expose && status < 500 ? err.message : status === 502 || status === 503 ? err.message : 'Something went wrong on our side.';
   if (!expose || status >= 500) console.error(req.method, req.path, err);
   if (res.headersSent) return next(err);
@@ -1004,6 +1120,7 @@ setInterval(() => {
   db.query(`DELETE FROM sessions WHERE expires_at < now()`).catch(() => {});
   db.query(`DELETE FROM oidc_payloads WHERE expires_at < now() - interval '1 day'`).catch(() => {});
   db.query(`DELETE FROM meta WHERE key LIKE 'newclient:%'`).catch(() => {});
+  applications.tidy().catch(() => {});
 }, 3600_000).unref();
 
 app.listen(PORT, () => console.log(`AlterEgo on ${cfg.publicUrl} (port ${PORT}); registry ${cfg.registryAddress || 'not deployed'}; relayer ${cfg.relayer || 'not set'}`));
